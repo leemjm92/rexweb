@@ -132,6 +132,8 @@ $ rexweb eval -b "$id" 'document.querySelector("#meta").textContent'
 | `screenshot [PATH]` | Save a PNG |
 | `console` | The page's console messages and uncaught errors, with stacks; `--errors`, `--clear`, `--since N` |
 | `network` | Its requests: fetch/XHR status and time, document status, failed loads; `--failed` |
+| `pick` | Turn on the element picker and wait for the person to click something |
+| `picks` | Elements picked with Cmd-C: HTML, React source file and line, selectors, a cropped PNG |
 | `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close` | |
 
 Scripts and agents must keep the ID from `open` and pass it with `-b ID`.
@@ -260,6 +262,15 @@ through to the originals, and listens for errors. The page can only add
 entries to its own pane's log, which stays in RexWeb's memory. One side
 effect: Safari's Web Inspector shows that script as the source of console
 messages.
+
+On localhost, 127.0.0.1, `*.localhost` and file pages, RexWeb also loads
+[React Grab](https://github.com/aidenybai/react-grab) (MIT) from
+`vendor/react-grab`, pinned and checked against npm's hash by
+`vendor/react-grab/update.sh`. RexWeb starts it with telemetry off, removes
+its Google Fonts import, and keeps "open in editor" from going to
+react-grab.com, so it makes no requests beyond the page's own server. RexWeb
+takes picks only from the top page of those origins. If your app already loads
+React Grab, RexWeb uses that copy and adds its plugin.
 
 One side effect: clicking into a page makes RexWeb the active app, so Rex's
 title bar dims.

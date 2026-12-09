@@ -433,6 +433,15 @@ final class LogSink: NSObject, WKScriptMessageHandler {
   weak var panel: Panel?
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
     guard var e = message.body as? [String: Any] else { return }
+    if message.name == "rexwebPick" {
+      // only from the top page of a loopback or file URL, where RexWeb installs React Grab
+      let origin = message.frameInfo.securityOrigin
+      let local = origin.protocol == "file" || ["localhost", "127.0.0.1", "::1", "[::1]"].contains(origin.host)
+        || origin.host.hasSuffix(".localhost")
+      guard message.frameInfo.isMainFrame, local, let panel else { return }
+      if e["kind"] as? String == "pick" { App.shared.addPick(e, from: panel) }
+      return
+    }
     if !message.frameInfo.isMainFrame, e["frame"] == nil { e["frame"] = message.frameInfo.request.url?.absoluteString }
     panel?.record(e)
   }
@@ -484,6 +493,11 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     conf.userContentController.addUserScript(WKUserScript(source: JS.capture, injectionTime: .atDocumentStart,
                                                           forMainFrameOnly: false, in: .page))
     conf.userContentController.add(logSink, contentWorld: .page, name: "rexwebLog")
+    if let grab = JS.grab {
+      conf.userContentController.addUserScript(WKUserScript(source: grab, injectionTime: .atDocumentStart,
+                                                            forMainFrameOnly: true, in: .page))
+      conf.userContentController.add(logSink, contentWorld: .page, name: "rexwebPick")
+    }
     web = WKWebView(frame: .zero, configuration: conf)
     window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                            styleMask: [.borderless], backing: .buffered, defer: false)
@@ -1259,7 +1273,10 @@ enum JS {
     const frame = window === window.top ? undefined : location.href;
     const post = (m) => { try { if (frame) m.frame = frame; handler.postMessage(m); } catch (_) {} };
     const clip = (s, n = 2000) => (s = String(s), s.length > n ? s.slice(0, n) + '…' : s);
-    const abs = (u) => { try { return new URL(String(u), location.href).href; } catch (_) { return String(u); } };
+    const abs = (u) => {
+      let s; try { s = new URL(String(u), location.href).href; } catch (_) { s = String(u); }
+      return /^data:/.test(s) && s.length > 80 ? s.slice(0, 60) + '…(' + s.length + ' chars)' : s;
+    };
     const errText = (e) => (e && e.name ? e.name + ': ' : '') + (e && e.message !== undefined ? e.message : String(e));
     const show = (v, d = 0, seen = new WeakSet()) => {
       if (typeof v === 'string') return d ? JSON.stringify(v) : v;
@@ -1305,6 +1322,7 @@ enum JS {
     };
     const here = () => String(new Error().stack || '').split('\n').slice(2).join('\n');
     const say = (level, args, stack) => {
+      if (window.__rexwebQuiet) return;
       const m = { kind: 'console', level, text: clip(format(args)) };
       const err = args.find((a) => a instanceof Error);
       if (stack || err) m.stack = clip(stack || err.stack || '', 4000);
@@ -1394,6 +1412,76 @@ enum JS {
     };
   })();
   """#
+
+  // React Grab (vendor/react-grab), on loopback and file pages only, main
+  // frame. Its own auto-start is held off so RexWeb can start it with
+  // telemetry off; an app that ships its own copy keeps it, and gets the
+  // rexweb plugin added. Picks go to the "rexwebPick" handler.
+  static let grabBefore = #"""
+  (function () {
+    var h = location.hostname;
+    if (!(location.protocol === 'file:' || h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || /\.localhost$/.test(h))) return;
+    var prev = window.__REACT_GRAB_DISABLED__;
+    window.__REACT_GRAB_DISABLED__ = true;
+    try {
+  """#
+
+  static let grabAfter = #"""
+    } finally {
+      if (prev === undefined) delete window.__REACT_GRAB_DISABLED__; else window.__REACT_GRAB_DISABLED__ = prev;
+    }
+    var M = globalThis.__REACT_GRAB_MODULE__;
+    var pick = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.rexwebPick;
+    if (!M || !pick) return;
+    var cssPath = function (el) {
+      var parts = [];
+      while (el && el.nodeType === 1 && parts.length < 6) {
+        if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) { parts.unshift('#' + CSS.escape(el.id)); break; }
+        var tag = el.tagName.toLowerCase(), parent = el.parentElement;
+        if (!parent) { parts.unshift(tag); break; }
+        var same = Array.prototype.filter.call(parent.children, function (c) { return c.tagName === el.tagName; });
+        parts.unshift(same.length > 1 ? tag + ':nth-of-type(' + (same.indexOf(el) + 1) + ')' : tag);
+        el = parent;
+      }
+      return parts.join(' > ');
+    };
+    var send = async function (elements, content) {
+      try {
+        elements = Array.prototype.slice.call(elements || [], 0, 20);
+        var src = null;
+        try { src = elements[0] && window.__REACT_GRAB__ && await window.__REACT_GRAB__.getSource(elements[0]); } catch (_) {}
+        pick.postMessage({
+          kind: 'pick', content: String(content || ''), url: location.href, title: document.title,
+          source: src && src.filePath ? src.filePath + (src.lineNumber ? ':' + src.lineNumber + (src.columnNumber ? ':' + src.columnNumber : '') : '') : undefined,
+          component: (src && src.componentName) || undefined,
+          selectors: elements.map(cssPath),
+          rects: elements.map(function (el) { var r = el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; }),
+        });
+      } catch (_) {}
+    };
+    var start = function () {
+      var api = window.__REACT_GRAB__;
+      if (!api) {
+        window.__rexwebQuiet = true; // its startup banner isn't the app's console output
+        try { api = M.init({ telemetry: false }); M.setGlobalApi(api); } finally { window.__rexwebQuiet = false; }
+      }
+      if (!api) return;
+      api.registerPlugin({ name: 'rexweb', hooks: {
+        onCopySuccess: send,
+        // keep "open in editor" local: without this React Grab falls back to react-grab.com/open-file
+        onOpenFile: function (filePath, lineNumber) { pick.postMessage({ kind: 'open', filePath: String(filePath), line: lineNumber || 0 }); return true; },
+      } });
+      Object.defineProperty(window, '__rexwebGrab', { value: api, configurable: true });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true }); else start();
+  }).call(window);
+  """#
+
+  static let grab: String? = {
+    guard let url = Bundle.main.url(forResource: "react-grab.global", withExtension: "js"),
+          let bundle = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+    return grabBefore + bundle + "\n" + grabAfter
+  }()
 
   static let snapshot = #"""
   const max = args.max || 400;
@@ -1544,6 +1632,65 @@ enum Links {
 final class App: NSObject, NSApplicationDelegate {
   static let shared = App()
   var panels: [String: Panel] = [:]
+  // elements the person picked with React Grab, newest last
+  var picks: [[String: Any]] = []
+  var pickSeq = 0
+  var pickWaiters: [(id: String?, since: Int, done: () -> Void)] = []
+  static let pickCap = 50
+  static let pickDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexweb/picks")
+
+  func addPick(_ raw: [String: Any], from p: Panel) {
+    pickSeq += 1
+    let seq = pickSeq
+    let content = (raw["content"] as? String) ?? ""
+    var e: [String: Any] = [
+      "seq": seq, "time": Int(Date().timeIntervalSince1970 * 1000), "pane": p.id,
+      "url": String(((raw["url"] as? String) ?? "").prefix(2000)), "title": String(((raw["title"] as? String) ?? "").prefix(200)),
+      "content": content.count > 20000 ? String(content.prefix(20000)) + "…" : content,
+      "source": ((raw["source"] as? String).map { String($0.prefix(500)) }) ?? NSNull(),
+      "component": ((raw["component"] as? String).map { String($0.prefix(200)) }) ?? NSNull(),
+      "selectors": ((raw["selectors"] as? [Any]) ?? []).compactMap { ($0 as? String).map { String($0.prefix(500)) } },
+    ]
+    // crop around the picked elements: their union, padded, inside the view
+    var box = CGRect.null
+    for r in (raw["rects"] as? [[String: Any]]) ?? [] {
+      let n = { (k: String) in (r[k] as? NSNumber)?.doubleValue ?? 0 }
+      box = box.union(CGRect(x: n("x"), y: n("y"), width: n("w"), height: n("h")))
+    }
+    let zoom = p.web.pageZoom * p.web.magnification
+    let crop = box.isNull ? CGRect.null
+      : CGRect(x: box.minX * zoom, y: box.minY * zoom, width: box.width * zoom, height: box.height * zoom)
+          .insetBy(dx: -8, dy: -8).intersection(p.web.bounds)
+    let finish = {
+      self.picks.append(e)
+      if self.picks.count > App.pickCap {
+        for old in self.picks.prefix(self.picks.count - App.pickCap) {
+          if let f = old["screenshot"] as? String { try? FileManager.default.removeItem(atPath: f) }
+        }
+        self.picks.removeFirst(self.picks.count - App.pickCap)
+      }
+      log("pick \(seq) in pane \(p.id.suffix(6))")
+      let ready = self.pickWaiters.filter { !self.picksAfter($0.since, pane: $0.id).isEmpty }
+      self.pickWaiters.removeAll { !self.picksAfter($0.since, pane: $0.id).isEmpty }
+      ready.forEach { $0.done() }
+    }
+    guard !crop.isNull, crop.width >= 2, crop.height >= 2 else { return finish() }
+    let conf = WKSnapshotConfiguration()
+    conf.rect = crop
+    p.web.takeSnapshot(with: conf) { img, _ in
+      if let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+         let png = rep.representation(using: .png, properties: [:]) {
+        try? FileManager.default.createDirectory(at: App.pickDir, withIntermediateDirectories: true)
+        let f = App.pickDir.appendingPathComponent("\(p.id.suffix(6))-\(seq).png")
+        if (try? png.write(to: f)) != nil { e["screenshot"] = f.path }
+      }
+      finish()
+    }
+  }
+
+  func picksAfter(_ since: Int, pane: String?) -> [[String: Any]] {
+    picks.filter { ($0["seq"] as? Int ?? 0) > since && (pane == nil || $0["pane"] as? String == pane) }
+  }
   let tracker = Tracker()
   let server = Server()
 
@@ -1750,6 +1897,31 @@ final class App: NSObject, NSApplicationDelegate {
         err == nil ? ok(["default": on ? Links.selfID : Links.fallbackID, "fallback": Links.fallbackID]) : fail(err!)
       }
       return
+    case "/picks":
+      var pane: String? = nil
+      if let raw = input["id"] as? String, !raw.isEmpty {
+        guard let p = resolve(raw) else { return fail("no single pane matches \(raw)") }
+        pane = p.id
+      }
+      let since = (input["since"] as? NSNumber)?.intValue ?? 0
+      let wait = (input["wait"] as? NSNumber)?.doubleValue ?? 0
+      let limit = max(1, (input["limit"] as? NSNumber)?.intValue ?? 20)
+      let answer = {
+        var list = self.picksAfter(since, pane: pane)
+        let more = max(0, list.count - limit)
+        if more > 0 { list = Array(list.suffix(limit)) }
+        if input["clear"] as? Bool == true {
+          for e in self.picks { if let f = e["screenshot"] as? String { try? FileManager.default.removeItem(atPath: f) } }
+          self.picks = []
+        }
+        ok(["entries": list, "omitted": more, "next": self.pickSeq])
+      }
+      if wait <= 0 || !picksAfter(since, pane: pane).isEmpty { return answer() }
+      var replied = false
+      let once = { if !replied { replied = true; answer() } }
+      pickWaiters.append((id: pane, since: since, done: once))
+      DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: once)
+      return
     case "/cookies/import":
       let domains = input["domains"] as? [String] ?? []
       let profile = input["profile"] as? String
@@ -1824,6 +1996,16 @@ final class App: NSObject, NSApplicationDelegate {
       if more > 0 { list = Array(list.suffix(limit)) }
       if input["clear"] as? Bool == true { if isNet { p.networkLog = [] } else { p.consoleLog = [] } }
       ok(["id": p.id, "url": p.web.url?.absoluteString ?? "", "entries": list, "omitted": more, "next": p.logSeq])
+    case "/grab":
+      guard JS.grab != nil else { return fail("React Grab isn't bundled with this RexWeb. Reinstall rexweb.") }
+      let on = input["on"] as? Bool ?? true
+      js(p, "const g = window.__rexwebGrab; if (!g) return false; \(on ? "g.activate()" : "g.deactivate()"); return true;", [:]) { v, e in
+        if let e { return fail(e) }
+        guard v as? Bool == true else {
+          return fail("React Grab isn't running on this page. RexWeb loads it on localhost, 127.0.0.1, *.localhost and file pages; reload the page if it was open before RexWeb restarted.")
+        }
+        ok(p.info())
+      }
     case "/back": p.web.goBack(); p.waitForLoad { _ in ok(p.info()) }
     case "/forward": p.web.goForward(); p.waitForLoad { _ in ok(p.info()) }
     case "/reload": p.web.reload(); p.waitForLoad { _ in ok(p.info()) }
