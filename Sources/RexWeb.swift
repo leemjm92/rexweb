@@ -1886,6 +1886,8 @@ final class App: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidFinishLaunching(_ n: Notification) {
+    // picks live in memory, so screenshots from an earlier run belong to nothing
+    try? FileManager.default.removeItem(at: App.pickDir)
     try? FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
     _ = Auth.token
     Rex.checkVersion()
