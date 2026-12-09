@@ -119,7 +119,8 @@ enum RexChrome {
       i.floatTop = 38
       let collapsed = (value("sidebarCollapsed") as? NSNumber)?.boolValue ?? false
       if !collapsed {
-        let w = (value("sidebarWidth") as? NSNumber)?.doubleValue ?? 0
+        // Rex saves sidebarWidth only once the sidebar is resized; until then it is 240.
+        let w = (value("sidebarWidth") as? NSNumber)?.doubleValue ?? 240
         if value("sidebarPosition") as? String == "right" { i.right = w; i.floatRight = w } else { i.left = w; i.floatLeft = w; i.floatTop = 0 }
       }
     }
@@ -143,6 +144,12 @@ func log(_ s: String) {
 enum Rex {
   static let queue = DispatchQueue(label: "rexweb.rex", attributes: .concurrent)
 
+  /// The environment for `rex`. RexWeb is usually started from a Rex pane and
+  /// inherits its REX_BLOCK, which would scope every command to that pane's
+  /// session (so `rex block inspect` can't find blocks in other sessions).
+  static let environment: [String: String] = ProcessInfo.processInfo.environment
+    .filter { !["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_WINDOW"].contains($0.key) }
+
   /// Arguments for `rex`, run against `server` (a host label) when it isn't nil.
   static func argv(_ args: [String], server: String?) -> [String] {
     guard let server, !server.isEmpty else { return args }
@@ -153,6 +160,7 @@ enum Rex {
   static func run(_ args: [String], server: String? = nil) -> Data? {
     let args = argv(args, server: server)
     let p = Process()
+    p.environment = environment
     if config.rexBin.contains("/") {
       p.executableURL = URL(fileURLWithPath: config.rexBin)
       p.arguments = args
@@ -287,6 +295,7 @@ enum Remotes {
   static func startShare(_ host: String, session: String?) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: config.rexBin)
+    p.environment = Rex.environment
     p.arguments = Rex.argv(["forward", "share"] + (session.map { ["-s", $0] } ?? [])
                            + ["--port", String(config.port), "127.0.0.1:\(config.port)"], server: host)
     p.standardOutput = FileHandle.nullDevice
@@ -363,6 +372,7 @@ enum Remotes {
   static func openForward(host: String, port: Int, listen: Int) -> (process: Process, base: URL)? {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: config.rexBin)
+    p.environment = Rex.environment
     p.arguments = Rex.argv(["forward", "open", "--url-only"] + (holder(on: host).map { ["-s", $0] } ?? [])
                            + ["--port", String(listen), "http://localhost:\(port)/"], server: host)
     let out = Pipe()
@@ -854,6 +864,7 @@ final class Tracker {
   func startEvents(_ server: String?) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: config.rexBin)
+    p.environment = Rex.environment
     p.arguments = Rex.argv(["events", "--all", "--json"], server: server)
     let out = Pipe()
     p.standardOutput = out
