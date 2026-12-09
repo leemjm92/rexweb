@@ -193,12 +193,44 @@ the pane headers. Floating panes and full screen work too.
 | `fallback_browser` | Bundle ID of the browser for other links, such as `com.apple.Safari`. |
 | `rex_bin` | Path of the `rex` command. `install.sh` sets it. |
 | `port` | Port of the local RexWeb server. |
+| `remotes` | Labels of Rex hosts whose sessions get browser panes. `rexweb remote add` sets it. |
 
 If a pane sits off its place, set `top`, `left`, `right`, `bottom`, `gap`,
 `header`, or `radius`. Values are in points. They replace the values that
 RexWeb detects.
 
 Restart RexWeb after you edit the file: `pkill -x RexWeb`.
+
+## Sessions on other machines
+
+Rex can show a session that runs on another machine, such as a Mac mini you
+reach with `rex -S mac-mini`. rexweb can put a browser pane in that session too.
+RexWeb still runs on the Mac in front of you: it lays the page over the remote
+pane and loads it here, so only the layout and HTTP cross the network, not
+pixels.
+
+```sh
+rexweb remote add mac-mini     # a label from: rex hosts
+```
+
+This copies `rexweb-pane` and your token into `~/.rexweb` on that machine and
+adds it to `remotes` in `~/.rexweb/config.json`. RexWeb then keeps
+`rex -S mac-mini forward share` running, so a pane there reaches it. On the
+remote machine, open a browser pane beside the current pane with:
+
+```sh
+rex split --split=right --shell=none -- ~/.rexweb/rexweb-pane localhost:3000
+```
+
+A remote pane's `localhost` means the remote machine: RexWeb reaches it through
+`rex -S mac-mini forward open`, on the same port number when it's free here, so
+links and redirects keep working.
+
+- The remote machine needs `jq` and `curl`.
+- A remote pane shows only while a Rex app on this Mac displays its session.
+- One Mac at a time per remote: the forward uses the same port on the remote
+  machine for every Mac.
+- `rexweb remote ls` lists the hosts, `rexweb remote remove HOST` stops it.
 
 ## Troubleshooting
 

@@ -8,7 +8,7 @@ url="${1:-}"
 cfg="$HOME/.rexweb/config.json"
 port="${REXWEB_PORT:-$(jq -r '.port // 18802' "$cfg" 2>/dev/null || echo 18802)}"
 id="${REX_BLOCK:?rexweb-pane must run inside a Rex pane}"
-session="${REX_SESSION:?rexweb-pane must run inside a Rex pane}"
+session="${REX_SESSION:-}" # current Rex doesn't set it; RexWeb looks it up from REX_BLOCK
 focus="${REXWEB_FOCUS:-false}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 

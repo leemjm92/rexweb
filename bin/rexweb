@@ -41,6 +41,9 @@ Sign-in and links:
   cookies     Import cookies, such as a sign-in from Chrome
   links       Open links you click in Rex in a browser pane
 
+Other machines:
+  remote      Show browser panes for sessions on another Rex host
+
 Setup:
   doctor      Check that rexweb is installed and can see Rex
   skill       Print the guide for coding agents
@@ -314,6 +317,33 @@ Usage:
 
 Set "links": "tab" in ~/.rexweb/config.json to open them in a new tab instead, and "fallback_browser" to a bundle ID, such as
 "com.apple.Safari", to choose where other links go.
+EOF
+    ;;
+    remote|remotes) cat <<'EOF'
+Show browser panes in Rex sessions that run on another machine, such as a Mac
+mini you reach with "rex -S mac-mini". RexWeb still runs here, on the Mac whose
+screen shows the Rex window: it lays the page over the remote pane and loads it
+here. Only the layout and HTTP cross the network, not pixels.
+
+"remote add HOST" copies rexweb-pane and your token into ~/.rexweb on HOST,
+adds HOST to "remotes" in ~/.rexweb/config.json, and restarts RexWeb. RexWeb then
+keeps "rex -S HOST forward share" running, so 127.0.0.1:18802 on HOST reaches it,
+and loads a remote pane's localhost URLs through "rex -S HOST forward open".
+
+On HOST, open a browser pane beside a pane with:
+  rex split --split=right --shell=none -- ~/.rexweb/rexweb-pane URL
+
+Commands:
+  add HOST     Set up HOST (a label from "rex hosts")
+  remove HOST  Stop showing panes from HOST
+  ls           List the hosts
+
+Usage:
+  rexweb remote add|remove HOST
+  rexweb remote ls
+
+HOST needs jq and curl. Its panes show only while this Mac's Rex app displays
+their session.
 EOF
     ;;
     *) help_root ;;
@@ -647,6 +677,61 @@ case "$cmd" in
           else "Off: \(.default) opens every link. Run \"rexweb links on\" to change that." end'
         ;;
       *) die "unknown links command \"$sub\". Run \"rexweb links --help\"." ;;
+    esac
+    ;;
+
+  remote|remotes)
+    sub="${1:-ls}"; shift || true
+    remotes_set() { # remotes_set JQ_FILTER HOST
+      local tmp; tmp="$(mktemp)"
+      { [ -f "$cfg" ] && cat "$cfg" || echo '{}'; } | jq --arg h "$2" "$1" > "$tmp" && mv "$tmp" "$cfg"
+    }
+    restart_app() {
+      # Wait for the old RexWeb to exit: while it closes its forwards it still
+      # answers /health, and its cleanup would close the new one's forwards.
+      pkill -x RexWeb 2>/dev/null || true
+      for _ in $(seq 1 100); do pgrep -x RexWeb >/dev/null || break; sleep 0.1; done
+      ensure_app
+    }
+    case "$sub" in
+      -h|--help|help) help_cmd remote ;;
+      ls|list) jq -r '.remotes // [] | .[]' "$cfg" 2>/dev/null || true ;;
+      remove)
+        host="${1:-}"; [ -n "$host" ] || die "remote remove needs a HOST"
+        remotes_set '.remotes = ((.remotes // []) - [$h])' "$host"
+        restart_app
+        echo "RexWeb no longer shows panes from $host."
+        ;;
+      add)
+        host="${1:-}"; [ -n "$host" ] || die "remote add needs a HOST, a label from: rex hosts"
+        command -v rex >/dev/null 2>&1 || die "the rex command isn't on PATH"
+        rex -S "$host" ls >/dev/null 2>&1 || die "can't reach Rex on $host. Check: rex hosts check"
+        ensure_app # makes the token
+        [ -n "$(token)" ] || die "no token in ~/.rexweb/token. Run: rexweb doctor"
+        pane="$self/rexweb-pane"; [ -f "$pane" ] || die "rexweb-pane isn't next to $self/rexweb. Reinstall rexweb."
+        # rex cp and rex run need a session on the host to hold their blocks
+        s="$(rex -S "$host" new rexweb-setup 2>/dev/null | tail -1)"
+        [ -n "$s" ] || die "couldn't open a session on $host"
+        trap 'rex -S "$host" kill "$s" >/dev/null 2>&1 || true' EXIT
+        on_host() { rex -S "$host" run -s "$s" --wait --focus=false --shell=none -- /bin/sh -c "$1" >/dev/null 2>&1; }
+        on_host 'mkdir -p "$HOME/.rexweb" && chmod 700 "$HOME/.rexweb"' || die "couldn't create ~/.rexweb on $host"
+        rex cp "$pane" "$host:.rexweb/rexweb-pane" >/dev/null || die "couldn't copy rexweb-pane to $host"
+        rex cp "$HOME/.rexweb/token" "$host:.rexweb/token" >/dev/null || die "couldn't copy the token to $host"
+        on_host 'chmod 755 "$HOME/.rexweb/rexweb-pane"; chmod 600 "$HOME/.rexweb/token"' || true
+        on_host 'PATH="$PATH:/usr/bin:/opt/homebrew/bin:/usr/local/bin"; command -v jq && command -v curl' \
+          || die "$host needs jq and curl for rexweb-pane. Install them there, then run this again."
+        remotes_set '.remotes = (((.remotes // []) - [$h]) + [$h])' "$host"
+        restart_app
+        # check that a pane on the host reaches this RexWeb through the forward
+        ok=0
+        for _ in $(seq 1 40); do
+          on_host "curl -sf -m 2 -X POST http://127.0.0.1:$port/health -H 'content-type: application/json' -d '{}'" && { ok=1; break; }
+          sleep 0.5
+        done
+        [ "$ok" = 1 ] || die "set up $host, but a pane there can't reach RexWeb yet. Run: rexweb doctor"
+        echo "Set up $host. On $host, open a browser pane with: rex split --split=right --shell=none -- ~/.rexweb/rexweb-pane URL"
+        ;;
+      *) die "unknown remote command \"$sub\". Run \"rexweb remote --help\"." ;;
     esac
     ;;
 
