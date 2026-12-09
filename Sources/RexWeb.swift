@@ -532,10 +532,60 @@ final class LogSink: NSObject, WKScriptMessageHandler {
         || origin.host.hasSuffix(".localhost")
       guard message.frameInfo.isMainFrame, local, let panel else { return }
       if e["kind"] as? String == "pick" { App.shared.addPick(e, from: panel) }
+      if e["kind"] as? String == "notes" { App.shared.addNotes(e, from: panel) }
       return
     }
     if !message.frameInfo.isMainFrame, e["frame"] == nil { e["frame"] = message.frameInfo.request.url?.absoluteString }
     panel?.record(e)
+  }
+}
+
+// Notes sent from a page: the text that goes to the agent, and which pane
+// that is. Text only goes to a pane whose foreground program is a coding
+// agent right now, never to a shell, and never without -b.
+enum Notes {
+  static func message(_ picks: [[String: Any]], url: String, screenshots: Bool) -> String {
+    let seqs = picks.compactMap { $0["seq"] as? Int }
+    let range = seqs.count > 1 ? "#\(seqs.first!)–#\(seqs.last!)" : seqs.first.map { "#\($0)" } ?? ""
+    var lines = ["Notes from the browser pane on \(url) (rexweb picks \(range)):"]
+    for (i, e) in picks.enumerated() {
+      let comment = (e["comment"] as? String ?? "").split(separator: "\n", omittingEmptySubsequences: false)
+      lines.append("\(i + 1). " + comment.joined(separator: "\n   "))
+      let at = [(e["component"] as? String).map { "<\($0)>" }, e["source"] as? String, (e["selectors"] as? [String])?.first]
+        .compactMap { $0 }.joined(separator: "  ")
+      if !at.isEmpty { lines.append("   at: \(at)") }
+      if screenshots, let f = e["screenshot"] as? String { lines.append("   screenshot: \(f)") }
+    }
+    return lines.joined(separator: "\n")
+  }
+
+  /// Is a coding agent the foreground program of `block`? Runs `rex`; call off the main thread.
+  static func runsAgent(_ block: String, server: String?) -> Bool {
+    guard let data = Rex.run(["block", "call", "-b", block, "process"], server: server),
+          let r = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let fg = r["foreground"] as? [String: Any] else { return false }
+    return ["path", "argv0", "invoked_path", "name"].contains { k in
+      (fg[k] as? String)?.range(of: #"(^|/)(claude|codex)([/._-]|$)"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+  }
+
+  /// The pane to send notes to: the one `rexweb annotate` named, else the only
+  /// agent pane in the browser pane's session. nil block: why there's none.
+  static func findAgent(explicit: String?, session: String, server: String?, excluding own: String) -> (block: String?, reason: String) {
+    if let b = explicit, !b.isEmpty {
+      guard !b.hasPrefix("-") else { return (nil, "\(b) isn't a pane") }
+      return runsAgent(b, server: server) ? (b, "") : (nil, "pane \(b.suffix(6)) isn't running Claude or Codex now")
+    }
+    guard let data = Rex.run(["block", "ls", "-s", session, "--json", "--short=false"], server: server),
+          let r = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let blocks = r["blocks"] as? [[String: Any]] else { return (nil, "couldn't list the panes in this tab") }
+    let ids = blocks.compactMap { $0["block_id"] as? String }.filter { !$0.isEmpty && $0 != own }
+    let agents = ids.filter { runsAgent($0, server: server) }
+    switch agents.count {
+    case 1: return (agents[0], "")
+    case 0: return (nil, "no pane in this tab is running Claude or Codex")
+    default: return (nil, "\(agents.count) panes in this tab run an agent; run \"rexweb annotate\" from the one that should get them")
+    }
   }
 }
 
@@ -572,6 +622,8 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   // `rexweb viewport`: a fixed page width (and maybe height) in CSS pixels.
   // Narrower than the pane: centered. Wider: zoomed out to fit.
   var viewport: (width: CGFloat, height: CGFloat?)?
+  // the agent's pane that notes sent from this page go to (`rexweb annotate`)
+  var agent: String?
   let logSink = LogSink()
 
   static let barHeight: CGFloat = 30
@@ -1560,20 +1612,175 @@ enum JS {
       }
       return parts.join(' > ');
     };
+    var rectOf = function (el) { var r = el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; };
+    var describe = async function (elements) {
+      var src = null;
+      try { src = elements[0] && window.__REACT_GRAB__ && await window.__REACT_GRAB__.getSource(elements[0]); } catch (_) {}
+      return {
+        source: src && src.filePath ? src.filePath + (src.lineNumber ? ':' + src.lineNumber + (src.columnNumber ? ':' + src.columnNumber : '') : '') : undefined,
+        component: (src && src.componentName) || undefined,
+        selectors: elements.map(cssPath),
+      };
+    };
     var send = async function (elements, content) {
       try {
         elements = Array.prototype.slice.call(elements || [], 0, 20);
-        var src = null;
-        try { src = elements[0] && window.__REACT_GRAB__ && await window.__REACT_GRAB__.getSource(elements[0]); } catch (_) {}
+        var d = await describe(elements);
         pick.postMessage({
           kind: 'pick', content: String(content || ''), url: location.href, title: document.title,
-          source: src && src.filePath ? src.filePath + (src.lineNumber ? ':' + src.lineNumber + (src.columnNumber ? ':' + src.columnNumber : '') : '') : undefined,
-          component: (src && src.componentName) || undefined,
-          selectors: elements.map(cssPath),
-          rects: elements.map(function (el) { var r = el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; }),
+          source: d.source, component: d.component, selectors: d.selectors, rects: elements.map(rectOf),
         });
       } catch (_) {}
     };
+
+    // Notes: React Grab's Comment (select an element, press Enter, type what
+    // to change) adds a numbered marker and a row in a panel instead of a
+    // pick. Send hands the batch to RexWeb, which keeps each note as a pick
+    // and passes the batch to the agent's pane when it can confirm one.
+    var notes = [], host = null, root = null, status = '', sending = false, raf = 0;
+    var color = '#ff5a1f';
+    var el = function (tag, css, text) { var e = document.createElement(tag); if (css) e.style.cssText = css; if (text != null) e.textContent = text; return e; };
+    var alive = function (n) {
+      var live = n.elements.filter(function (e) { return e.isConnected; });
+      if (!live.length) {
+        // React may have replaced the node: find it again by its selector
+        live = n.selectors.map(function (s) { try { return document.querySelector(s); } catch (_) { return null; } }).filter(Boolean);
+        if (live.length) n.elements = live;
+      }
+      return live;
+    };
+    var unionRect = function (els) {
+      var b = null;
+      els.forEach(function (e) {
+        var r = e.getBoundingClientRect();
+        b = b ? { l: Math.min(b.l, r.left), t: Math.min(b.t, r.top), r: Math.max(b.r, r.right), b: Math.max(b.b, r.bottom) }
+              : { l: r.left, t: r.top, r: r.right, b: r.bottom };
+      });
+      return b;
+    };
+    var ensureHost = function () {
+      if (host && host.isConnected) return;
+      host = el('div', 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;');
+      host.id = '__rexweb_notes';
+      host.setAttribute('data-react-grab-ignore', '');
+      root = host.attachShadow({ mode: 'open' });
+      (document.body || document.documentElement).appendChild(host);
+    };
+    // React Grab's comment mode: the next element clicked opens its text box
+    var addNote = function () { var g = window.__rexwebGrab; if (g) g.comment(); };
+    var place = function () {
+      raf = 0;
+      if (!root) return;
+      root.querySelectorAll('[data-marker]').forEach(function (m) {
+        var n = notes[+m.dataset.marker], live = n && alive(n), b = live && live.length && unionRect(live);
+        if (!b || b.r - b.l < 1) { m.style.display = 'none'; return; }
+        m.style.display = '';
+        var box = m.firstChild, dot = m.lastChild;
+        box.style.left = (b.l - 3) + 'px'; box.style.top = (b.t - 3) + 'px';
+        box.style.width = (b.r - b.l + 6) + 'px'; box.style.height = (b.b - b.t + 6) + 'px';
+        dot.style.left = Math.max(2, b.l - 11) + 'px'; dot.style.top = Math.max(2, b.t - 11) + 'px';
+      });
+      if (notes.length) raf = requestAnimationFrame(place); // layout moves under us; a few rects per frame is cheap
+    };
+    var render = function () {
+      if (!notes.length && !status) { if (host) host.remove(); host = root = null; return; }
+      ensureHost();
+      root.textContent = '';
+      notes.forEach(function (n, i) {
+        var m = el('div', 'position:fixed;inset:0;pointer-events:none;');
+        m.dataset.marker = i;
+        m.appendChild(el('div', 'position:fixed;box-sizing:border-box;border:2px solid ' + color + ';border-radius:5px;background:' + color + '14;'));
+        m.appendChild(el('div', 'position:fixed;min-width:22px;height:22px;padding:0 5px;box-sizing:border-box;border-radius:11px;background:' + color +
+          ';color:#fff;font:700 12px/22px -apple-system,system-ui,sans-serif;text-align:center;box-shadow:0 1px 4px #0004;', String(i + 1)));
+        root.appendChild(m);
+      });
+      var panel = el('div', 'position:fixed;left:12px;bottom:12px;width:300px;max-height:50vh;display:flex;flex-direction:column;pointer-events:auto;' +
+        'background:#1c1c1e;color:#f2f2f7;border-radius:10px;box-shadow:0 6px 24px #0006;font:13px/1.35 -apple-system,system-ui,sans-serif;overflow:hidden;');
+      panel.appendChild(el('div', 'padding:8px 10px;font-weight:600;border-bottom:1px solid #ffffff1a;',
+        notes.length ? 'Notes for the agent (' + notes.length + ')' : 'Notes for the agent'));
+      var list = el('div', 'overflow:auto;');
+      notes.forEach(function (n, i) {
+        var row = el('div', 'display:flex;gap:8px;align-items:flex-start;padding:6px 10px;cursor:pointer;border-bottom:1px solid #ffffff0d;');
+        row.title = 'Scroll to it';
+        row.appendChild(el('span', 'flex:none;color:' + color + ';font-weight:700;min-width:16px;', String(i + 1)));
+        var text = el('div', 'flex:1;min-width:0;');
+        text.appendChild(el('div', 'white-space:pre-wrap;word-break:break-word;', n.comment));
+        var where = [n.component && '<' + n.component + '>', n.source && n.source.split('/').slice(-1)[0]].filter(Boolean).join(' · ');
+        if (where) text.appendChild(el('div', 'color:#8e8e93;font-size:11px;margin-top:2px;', where));
+        row.appendChild(text);
+        var x = el('button', 'flex:none;all:unset;cursor:pointer;color:#8e8e93;padding:0 4px;font-size:15px;line-height:1;', '×');
+        x.title = 'Delete note';
+        x.onclick = function (ev) { ev.stopPropagation(); notes.splice(i, 1); render(); };
+        row.appendChild(x);
+        row.onclick = function () { var live = alive(n); if (live[0]) live[0].scrollIntoView({ block: 'center', behavior: 'smooth' }); };
+        list.appendChild(row);
+      });
+      panel.appendChild(list);
+      if (status) panel.appendChild(el('div', 'padding:6px 10px;color:#c7c7cc;font-size:12px;white-space:pre-wrap;', status));
+      var bar = el('div', 'display:flex;gap:6px;padding:8px 10px;justify-content:flex-end;');
+      var button = function (label, primary, fn) {
+        var b = el('button', 'all:unset;cursor:pointer;padding:4px 10px;border-radius:6px;font-weight:600;' +
+          (primary ? 'background:' + color + ';color:#fff;' : 'background:#ffffff1a;color:#f2f2f7;'), label);
+        b.onclick = fn;
+        bar.appendChild(b);
+        return b;
+      };
+      if (!notes.length) button('Close', false, function () { status = ''; render(); });
+      else button('Clear', false, function () { notes = []; status = ''; render(); });
+      button('Add note', false, addNote);
+      if (notes.length) {
+        var s = button(sending ? 'Sending…' : 'Send', true, function () { if (!sending) sendNotes(); });
+        if (sending) s.style.opacity = '.6';
+      }
+      panel.appendChild(bar);
+      root.appendChild(panel);
+      if (!raf) raf = requestAnimationFrame(place);
+    };
+    var sendNotes = function () {
+      sending = true; status = ''; render();
+      pick.postMessage({
+        kind: 'notes', url: location.href, title: document.title,
+        items: notes.map(function (n) {
+          var live = alive(n);
+          return { comment: n.comment, content: n.content, source: n.source, component: n.component,
+                   selectors: n.selectors, rects: live.map(rectOf) };
+        }),
+      });
+      // RexWeb answers through __rexwebNotes.sent; don't strand the button if it never does
+      setTimeout(function () { if (sending) window.__rexwebNotes.sent({ error: 'RexWeb did not answer. Your notes are still here.' }); }, 15000);
+    };
+    var lastRaw = null;
+    var copied = async function (elements, content) {
+      // A comment arrives as "comment\n" + what a plain copy would have been
+      var raw = lastRaw; lastRaw = null;
+      content = String(content || '');
+      if (raw == null || content === raw || content.slice(-(raw.length + 1)) !== '\n' + raw) return send(elements, content);
+      try {
+        elements = Array.prototype.slice.call(elements || [], 0, 20);
+        var d = await describe(elements);
+        notes.push({ elements: elements, comment: content.slice(0, content.length - raw.length - 1).trim(), content: raw,
+                     source: d.source, component: d.component, selectors: d.selectors });
+        status = '';
+        render();
+      } catch (_) {}
+    };
+    Object.defineProperty(window, '__rexwebNotes', { configurable: true, value: {
+      count: function () { return notes.length; },
+      open: function () { if (!notes.length) status = 'Pick an element and type what to change. Add as many notes as you like, then Send.'; render(); addNote(); },
+      // RexWeb's answer to a Send: {seqs, to} when it went to an agent's pane, {seqs, pulled} when
+      // `rexweb annotate` was waiting for it, {seqs, reason} when it was only kept as picks, {error}
+      sent: function (r) {
+        sending = false;
+        if (r && r.error) { status = 'Not sent: ' + r.error; return render(); }
+        var kept = r && r.seqs && r.seqs.length ? 'Kept as picks #' + r.seqs[0] + (r.seqs.length > 1 ? '–#' + r.seqs[r.seqs.length - 1] : '') + '. ' : '';
+        status = r && r.to ? 'Sent to the agent in pane ' + r.to + '. ' + kept
+               : r && r.pulled ? 'Handed to the agent waiting in "rexweb annotate". ' + kept
+               : kept + 'Not sent to an agent' + (r && r.reason ? ': ' + r.reason : '') + '. Ask it to run "rexweb picks".';
+        notes = [];
+        render();
+        setTimeout(function () { if (!notes.length && !sending) { status = ''; render(); } }, 8000);
+      },
+    } });
     var start = function () {
       var api = window.__REACT_GRAB__;
       if (!api) {
@@ -1582,7 +1789,9 @@ enum JS {
       }
       if (!api) return;
       api.registerPlugin({ name: 'rexweb', hooks: {
-        onCopySuccess: send,
+        // runs after React Grab's own transforms: remember the plain copy so a comment can be split off it
+        transformCopyContent: function (content) { lastRaw = String(content); return content; },
+        onCopySuccess: copied,
         // keep "open in editor" local: without this React Grab falls back to react-grab.com/open-file
         onOpenFile: function (filePath, lineNumber) { pick.postMessage({ kind: 'open', filePath: String(filePath), line: lineNumber || 0 }); return true; },
       } });
@@ -1646,9 +1855,9 @@ enum JS {
   return true;
   """#
 
-  // React Grab's toolbar: hidden in screenshots and recordings, then put back
+  // React Grab's toolbar and the notes panel: hidden in screenshots and recordings, then put back
   static let grabToolbar = #"""
-  for (const el of document.querySelectorAll('body > [data-react-grab], html > [data-react-grab]')) {
+  for (const el of document.querySelectorAll('body > [data-react-grab], html > [data-react-grab], #__rexweb_notes')) {
     if (args.hide) { el.dataset.rexwebHidden = '1'; el.style.setProperty('visibility', 'hidden', 'important'); }
     else if (el.dataset.rexwebHidden) { delete el.dataset.rexwebHidden; el.style.removeProperty('visibility'); }
   }
@@ -1809,11 +2018,16 @@ final class App: NSObject, NSApplicationDelegate {
   // elements the person picked with React Grab, newest last
   var picks: [[String: Any]] = []
   var pickSeq = 0
-  var pickWaiters: [(id: String?, since: Int, done: () -> Void)] = []
+  // notes: only wait for a batch of notes (`rexweb annotate`), not a single pick
+  struct PickWaiter { let key: Int, id: String?, since: Int, notes: Bool, done: () -> Void }
+  var pickWaiters: [PickWaiter] = []
+  var waiterKey = 0
+  var noteBatch = 0
   static let pickCap = 50
   static let pickDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexweb/picks")
 
-  func addPick(_ raw: [String: Any], from p: Panel) {
+  /// `notify` false: the caller wakes waiters itself, once a whole batch is in
+  func addPick(_ raw: [String: Any], from p: Panel, batch: Int? = nil, notify: Bool = true, done: (([String: Any]) -> Void)? = nil) {
     pickSeq += 1
     let seq = pickSeq
     let content = (raw["content"] as? String) ?? ""
@@ -1825,6 +2039,8 @@ final class App: NSObject, NSApplicationDelegate {
       "component": ((raw["component"] as? String).map { String($0.prefix(200)) }) ?? NSNull(),
       "selectors": ((raw["selectors"] as? [Any]) ?? []).compactMap { ($0 as? String).map { String($0.prefix(500)) } },
     ]
+    if let c = raw["comment"] as? String, !c.isEmpty { e["comment"] = String(c.prefix(5000)) }
+    if let batch { e["batch"] = batch }
     // crop around the picked elements: their union, padded, inside the view
     var box = CGRect.null
     for r in (raw["rects"] as? [[String: Any]]) ?? [] {
@@ -1844,9 +2060,8 @@ final class App: NSObject, NSApplicationDelegate {
         self.picks.removeFirst(self.picks.count - App.pickCap)
       }
       log("pick \(seq) in pane \(p.id.suffix(6))")
-      let ready = self.pickWaiters.filter { !self.picksAfter($0.since, pane: $0.id).isEmpty }
-      self.pickWaiters.removeAll { !self.picksAfter($0.since, pane: $0.id).isEmpty }
-      ready.forEach { $0.done() }
+      if notify { self.wakePickWaiters() }
+      done?(e)
     }
     guard !crop.isNull, crop.width >= 2, crop.height >= 2 else { return finish() }
     let conf = WKSnapshotConfiguration()
@@ -1862,8 +2077,56 @@ final class App: NSObject, NSApplicationDelegate {
     }
   }
 
-  func picksAfter(_ since: Int, pane: String?) -> [[String: Any]] {
-    picks.filter { ($0["seq"] as? Int ?? 0) > since && (pane == nil || $0["pane"] as? String == pane) }
+  func picksAfter(_ since: Int, pane: String?, notes: Bool = false) -> [[String: Any]] {
+    picks.filter { ($0["seq"] as? Int ?? 0) > since && (pane == nil || $0["pane"] as? String == pane) && (!notes || $0["batch"] != nil) }
+  }
+
+  func wakePickWaiters() {
+    let met = { (w: PickWaiter) in !self.picksAfter(w.since, pane: w.id, notes: w.notes).isEmpty }
+    let ready = pickWaiters.filter(met)
+    pickWaiters.removeAll(where: met)
+    ready.forEach { $0.done() }
+  }
+
+  /// A batch of notes from the page's Send button. Each note becomes a pick
+  /// (with its comment and a screenshot); then the batch goes to whoever
+  /// asked for it: a waiting `rexweb annotate`, else the agent's pane through
+  /// `rex send`, if one can be confirmed. The page hears back either way.
+  func addNotes(_ raw: [String: Any], from p: Panel) {
+    let items = ((raw["items"] as? [[String: Any]]) ?? []).prefix(50)
+    let answer = { (r: [String: Any]) in self.js(p, "window.__rexwebNotes && window.__rexwebNotes.sent(args.r); return true;", ["r": r]) { _, _ in } }
+    guard !items.isEmpty else { return answer(["error": "there were no notes to send"]) }
+    noteBatch += 1
+    let batch = noteBatch
+    var added: [[String: Any]] = []
+    let group = DispatchGroup()
+    for item in items {
+      var r = item
+      r["url"] = raw["url"]; r["title"] = raw["title"]
+      group.enter()
+      addPick(r, from: p, batch: batch, notify: false) { e in added.append(e); group.leave() }
+    }
+    group.notify(queue: .main) {
+      added.sort { ($0["seq"] as? Int ?? 0) < ($1["seq"] as? Int ?? 0) }
+      let seqs = added.compactMap { $0["seq"] as? Int }
+      log("notes batch \(batch) in pane \(p.id.suffix(6)): picks \(seqs.map(String.init).joined(separator: ","))")
+      let pulled = self.pickWaiters.contains { $0.notes && !self.picksAfter($0.since, pane: $0.id, notes: true).isEmpty }
+      self.wakePickWaiters()
+      if pulled { return answer(["seqs": seqs, "pulled": true]) }
+      let message = Notes.message(added, url: raw["url"] as? String ?? "", screenshots: p.server == nil)
+      let (agent, server, session, own) = (p.agent, p.server, p.session, p.id)
+      Rex.queue.async {
+        let found = Notes.findAgent(explicit: agent, session: session, server: server, excluding: own)
+        guard let target = found.block else {
+          return DispatchQueue.main.async { answer(["seqs": seqs, "reason": found.reason]) }
+        }
+        let sent = Rex.run(["send", "-b", target, "--submit", message], server: server) != nil
+        log("notes batch \(batch) \(sent ? "sent" : "failed to send") to \(target.suffix(6))")
+        DispatchQueue.main.async {
+          answer(sent ? ["seqs": seqs, "to": String(target.suffix(6))] : ["seqs": seqs, "reason": "rex send to pane \(target.suffix(6)) failed"])
+        }
+      }
+    }
   }
   let tracker = Tracker()
   let server = Server()
@@ -2082,8 +2345,9 @@ final class App: NSObject, NSApplicationDelegate {
       let since = (input["since"] as? NSNumber)?.intValue ?? 0
       let wait = (input["wait"] as? NSNumber)?.doubleValue ?? 0
       let limit = max(1, (input["limit"] as? NSNumber)?.intValue ?? 20)
+      let notes = input["notes"] as? Bool ?? false
       let answer = {
-        var list = self.picksAfter(since, pane: pane)
+        var list = self.picksAfter(since, pane: pane, notes: notes)
         let more = max(0, list.count - limit)
         if more > 0 { list = Array(list.suffix(limit)) }
         if input["clear"] as? Bool == true {
@@ -2092,11 +2356,17 @@ final class App: NSObject, NSApplicationDelegate {
         }
         ok(["entries": list, "omitted": more, "next": self.pickSeq])
       }
-      if wait <= 0 || !picksAfter(since, pane: pane).isEmpty { return answer() }
+      if wait <= 0 || !picksAfter(since, pane: pane, notes: notes).isEmpty { return answer() }
       var replied = false
       let once = { if !replied { replied = true; answer() } }
-      pickWaiters.append((id: pane, since: since, done: once))
-      DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: once)
+      waiterKey += 1
+      let key = waiterKey
+      pickWaiters.append(PickWaiter(key: key, id: pane, since: since, notes: notes, done: once))
+      DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+        // gone from the list, or a later Send would think someone is still waiting
+        self.pickWaiters.removeAll { $0.key == key }
+        once()
+      }
       return
     case "/cookies/import":
       let domains = input["domains"] as? [String] ?? []
@@ -2176,6 +2446,16 @@ final class App: NSObject, NSApplicationDelegate {
       guard JS.grab != nil else { return fail("React Grab isn't bundled with this RexWeb. Reinstall rexweb.") }
       let on = input["on"] as? Bool ?? true
       js(p, "const g = window.__rexwebGrab; if (!g) return false; \(on ? "g.activate()" : "g.deactivate()"); return true;", [:]) { v, e in
+        if let e { return fail(e) }
+        guard v as? Bool == true else {
+          return fail("React Grab isn't running on this page. RexWeb loads it on localhost, 127.0.0.1, *.localhost and file pages; reload the page if it was open before RexWeb restarted.")
+        }
+        ok(p.info())
+      }
+    case "/annotate":
+      guard JS.grab != nil else { return fail("React Grab isn't bundled with this RexWeb. Reinstall rexweb.") }
+      if let to = input["to"] as? String, !to.isEmpty { p.agent = to }
+      js(p, "const n = window.__rexwebNotes; if (!n) return false; n.open(); return true;", [:]) { v, e in
         if let e { return fail(e) }
         guard v as? Bool == true else {
           return fail("React Grab isn't running on this page. RexWeb loads it on localhost, 127.0.0.1, *.localhost and file pages; reload the page if it was open before RexWeb restarted.")

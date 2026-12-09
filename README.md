@@ -137,6 +137,7 @@ $ rexweb eval -b "$id" 'document.querySelector("#meta").textContent'
 | `record start`, `record stop [PATH]` | Record the page as MP4 or GIF, with the agent's clicks and typing outlined (needs ffmpeg) |
 | `pick` | Turn on the element picker and wait for the person to click something |
 | `picks` | Elements picked with Cmd-C: HTML, React source file and line, selectors, a cropped PNG |
+| `annotate` | Open the notes panel: the person marks elements with what to change and presses Send |
 | `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close` | |
 
 Scripts and agents must keep the ID from `open` and pass it with `-b ID`.
@@ -275,6 +276,15 @@ its Google Fonts import, and keeps "open in editor" from going to
 react-grab.com, so it makes no requests beyond the page's own server. RexWeb
 takes picks only from the top page of those origins. If your app already loads
 React Grab, RexWeb uses that copy and adds its plugin.
+
+To tell the agent what to change, use React Grab's Comment (select an
+element, press Enter, type) or run `rexweb annotate`. Each note gets a
+numbered marker on the page and a row in a notes panel; add as many as you
+like, then press Send. RexWeb keeps every note as a pick, and pastes the batch
+into the agent's pane with `rex send`: the pane that ran `rexweb annotate`, or
+else the only pane in the tab running Claude or Codex. It checks that pane's
+foreground program just before sending and never sends to a shell. A comment
+also lands on the clipboard, as React Grab's copies do.
 
 One side effect: clicking into a page makes RexWeb the active app, so Rex's
 title bar dims.
