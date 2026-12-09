@@ -132,6 +132,8 @@ $ rexweb eval -b "$id" 'document.querySelector("#meta").textContent'
 | `screenshot [PATH]` | Save a PNG |
 | `console` | The page's console messages and uncaught errors, with stacks; `--errors`, `--clear`, `--since N` |
 | `network` | Its requests: fetch/XHR status and time, document status, failed loads; `--failed` |
+| `viewport SIZE` | Lay the page out at `mobile`, `tablet`, `laptop`, `desktop`, `WIDTH` or `WIDTHxHEIGHT`; `reset` |
+| `appearance MODE` | `dark`, `light` or `auto` for `prefers-color-scheme` |
 | `pick` | Turn on the element picker and wait for the person to click something |
 | `picks` | Elements picked with Cmd-C: HTML, React source file and line, selectors, a cropped PNG |
 | `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close` | |

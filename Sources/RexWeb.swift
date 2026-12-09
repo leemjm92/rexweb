@@ -475,6 +475,10 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   var networkLog: [[String: Any]] = []
   var logSeq = 0
   var muteScriptErrorUntil = Date.distantPast
+  var userZoom: CGFloat = 1 // Cmd-plus and Cmd-minus
+  // `rexweb viewport`: a fixed page width (and maybe height) in CSS pixels.
+  // Narrower than the pane: centered. Wider: zoomed out to fit.
+  var viewport: (width: CGFloat, height: CGFloat?)?
   let logSink = LogSink()
 
   static let barHeight: CGFloat = 30
@@ -573,7 +577,21 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     forwardButton.frame = NSRect(x: 30, y: 4, width: 24, height: 22)
     reloadButton.frame = NSRect(x: 54, y: 4, width: 24, height: 22)
     urlField.frame = NSRect(x: 84, y: 4, width: max(40, b.width - 92), height: 22)
-    web.frame = NSRect(x: 0, y: 0, width: b.width, height: max(0, b.height - h))
+    let availW = b.width, availH = max(0, b.height - h)
+    guard let vp = viewport else {
+      if web.pageZoom != userZoom { web.pageZoom = userZoom }
+      web.frame = NSRect(x: 0, y: 0, width: availW, height: availH)
+      return
+    }
+    // zoom out to fit both sides. The frame is whole points, so pick the zoom
+    // from a whole-point width: then the page's CSS width is exact.
+    var fit = min(1, availW / vp.width)
+    if let vh = vp.height { fit = min(fit, availH / vh) }
+    let w = fit >= 1 ? vp.width : max(1, (vp.width * fit).rounded(.down))
+    let zoom = fit >= 1 ? 1 : w / (vp.width + 0.01)
+    if web.pageZoom != zoom { web.pageZoom = zoom }
+    let ht = min(availH, vp.height.map { ($0 * zoom).rounded(.up) } ?? availH)
+    web.frame = NSRect(x: ((availW - w) / 2).rounded(), y: availH - ht, width: w, height: ht)
   }
 
   override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
@@ -596,7 +614,9 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
 
   func info() -> [String: Any] {
     ["id": id, "session": session, "server": orNull(server), "url": web.url?.absoluteString ?? "", "title": web.title ?? "",
-     "loading": web.isLoading, "visible": visible, "error": orNull(lastError)]
+     "loading": web.isLoading, "visible": visible, "error": orNull(lastError),
+     "viewport": viewport.map { v in v.height.map { "\(Int(v.width))x\(Int($0))" } ?? "\(Int(v.width))" } ?? NSNull(),
+     "appearance": web.appearance.map { $0.name == .darkAqua ? "dark" : "light" } ?? "auto"]
   }
 
   static func normalize(_ raw: String) -> URL? {
@@ -1756,9 +1776,9 @@ final class App: NSObject, NSApplicationDelegate {
       case "r": p.web.reload(); return true
       case "[": p.web.goBack(); return true
       case "]": p.web.goForward(); return true
-      case "=", "+": p.web.pageZoom = min(3, p.web.pageZoom + 0.1); return true
-      case "-": p.web.pageZoom = max(0.3, p.web.pageZoom - 0.1); return true
-      case "0": p.web.pageZoom = 1; return true
+      case "=", "+": p.userZoom = min(3, p.userZoom + 0.1); p.layout(); return true
+      case "-": p.userZoom = max(0.3, p.userZoom - 0.1); p.layout(); return true
+      case "0": p.userZoom = 1; p.layout(); return true
       case "w": Rex.async(["block", "close", p.id], server: p.server); return true
       default: break
       }
@@ -2006,6 +2026,34 @@ final class App: NSObject, NSApplicationDelegate {
         }
         ok(p.info())
       }
+    case "/viewport":
+      let ua = input["user_agent"] as? String ?? ""
+      if input["reset"] as? Bool == true {
+        p.viewport = nil
+      } else {
+        guard let w = (input["width"] as? NSNumber)?.doubleValue, w >= 100, w <= 8000 else { return fail("width must be 100 to 8000") }
+        let h = (input["height"] as? NSNumber)?.doubleValue
+        if let h, h < 100 || h > 8000 { return fail("height must be 100 to 8000") }
+        p.viewport = (CGFloat(w), h.map { CGFloat($0) })
+      }
+      p.layout()
+      // a new user agent only reaches the server on the next load
+      let newUA: String? = ua.isEmpty ? nil : ua
+      if p.web.customUserAgent != newUA && !(newUA == nil && (p.web.customUserAgent ?? "").isEmpty) {
+        p.web.customUserAgent = newUA
+        p.web.reload()
+        return p.waitForLoad { _ in ok(p.info()) }
+      }
+      // let the page reflow before the caller takes a screenshot
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ok(p.info()) }
+    case "/appearance":
+      switch input["mode"] as? String ?? "" {
+      case "dark": p.web.appearance = NSAppearance(named: .darkAqua)
+      case "light": p.web.appearance = NSAppearance(named: .aqua)
+      case "auto": p.web.appearance = nil
+      default: return fail("mode must be dark, light, or auto")
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ok(p.info()) }
     case "/back": p.web.goBack(); p.waitForLoad { _ in ok(p.info()) }
     case "/forward": p.web.goForward(); p.waitForLoad { _ in ok(p.info()) }
     case "/reload": p.web.reload(); p.waitForLoad { _ in ok(p.info()) }

@@ -36,6 +36,8 @@ Automation:
   eval        Evaluate JavaScript and print the result
   wait        Wait for an element, some text, or the page to load
   screenshot  Save a PNG of the page
+  viewport    Show the page at a phone, tablet or desktop width
+  appearance  Show the page in dark or light mode
 
 Debugging:
   console     Print the page's console messages and uncaught errors
@@ -325,6 +327,48 @@ Options:
   -n, --limit N      print at most the last N picks (default 20)
       --clear        forget all picks and delete their screenshots, after printing
       --json         output {entries, next, omitted} as JSON
+EOF
+    ;;
+    viewport) cat <<'EOF'
+Show the page at a given width, as a phone, tablet or desktop would lay it
+out. A narrower page is centered in the pane; a wider one is zoomed out to
+fit, so it lays out at full width. Screenshots capture just the page. The
+setting stays until reset, across navigations.
+
+SIZE is a preset, WIDTH, or WIDTHxHEIGHT in CSS pixels:
+  mobile   390x844, with an iPhone Safari user agent (reloads the page)
+  tablet   820x1180
+  laptop   1280x800
+  desktop  1440x900
+  reset    fill the pane again (and drop the iPhone user agent)
+
+Examples:
+  rexweb viewport mobile && rexweb screenshot /tmp/mobile.png
+  rexweb viewport 1024
+  rexweb viewport reset
+
+Usage:
+  rexweb viewport [SIZE] [flags]
+
+Options:
+  -b, --block BLOCK  act on BLOCK (defaults to the most recently used browser pane)
+      --json         output the pane's info as JSON
+EOF
+    ;;
+    appearance) cat <<'EOF'
+Show the page in dark or light mode: sets what prefers-color-scheme reports.
+auto follows macOS again.
+
+Examples:
+  rexweb appearance dark && rexweb screenshot /tmp/dark.png
+  rexweb appearance auto
+
+Usage:
+  rexweb appearance dark|light|auto [flags]
+
+Options:
+  -b, --block BLOCK  act on BLOCK (defaults to the most recently used browser pane)
+      --json         output the pane's info as JSON
 EOF
     ;;
     eval) cat <<'EOF'
@@ -803,6 +847,39 @@ case "$cmd" in
       (if .source then "\n  source: \(.source)" + (if .component then " (\(.component))" else "" end) else "" end) +
       (if (.selectors | length) > 0 then "\n  selector: " + (.selectors | join("  |  ")) else "" end) +
       (if .screenshot then "\n  screenshot: \(.screenshot)" else "" end) + "\n"' <<<"$out"
+    ;;
+
+  viewport|vp)
+    cmd=viewport; parse "$@"
+    if [ ${#rest[@]} -eq 0 ]; then
+      out="$(api /info "$(target)")"
+      if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -r '"viewport \(.viewport // "fills the pane")  appearance \(.appearance)"' <<<"$out"; fi
+      exit 0
+    fi
+    iphone='Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+    ua="" w="" h=""
+    case "${rest[0]}" in
+      mobile|phone|iphone) w=390 h=844 ua="$iphone" ;;
+      tablet|ipad) w=820 h=1180 ;;
+      laptop) w=1280 h=800 ;;
+      desktop) w=1440 h=900 ;;
+      reset|off|none) ;;
+      *x*) w="${rest[0]%x*}" h="${rest[0]#*x}" ;;
+      *) w="${rest[0]}" ;;
+    esac
+    case "$w$h" in *[!0-9]*) die "invalid size \"${rest[0]}\": use mobile, tablet, laptop, desktop, reset, WIDTH, or WIDTHxHEIGHT" ;; esac
+    if [ -z "$w" ]; then body="$(jq -nc --arg id "$block" '{id:$id, reset:true}')"
+    else body="$(jq -nc --arg id "$block" --argjson w "$w" --arg h "$h" --arg ua "$ua" \
+      '{id:$id, width:$w, user_agent:$ua} + (if $h == "" then {} else {height: ($h | tonumber)} end)')"; fi
+    out="$(api /viewport "$body" 60)"
+    if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -r '"viewport \(.viewport // "fills the pane")"' <<<"$out"; fi
+    ;;
+
+  appearance|theme)
+    cmd=appearance; parse "$@"
+    [ ${#rest[@]} -ge 1 ] || die "appearance needs dark, light, or auto"
+    out="$(api /appearance "$(jq -nc --arg id "$block" --arg m "${rest[0]}" '{id:$id, mode:$m}')")"
+    if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -r '"appearance \(.appearance)"' <<<"$out"; fi
     ;;
 
   screenshot|shot)
