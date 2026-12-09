@@ -794,7 +794,8 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
       record(["kind": "network", "type": navigationResponse.isForMainFrame ? "document" : "frame",
               "url": r.url?.absoluteString ?? "", "status": r.statusCode])
     }
-    decisionHandler(.allow)
+    // WebKit's own default when this method isn't implemented
+    decisionHandler(navigationResponse.canShowMIMEType ? .allow : .cancel)
   }
 
   func failed(_ error: Error) {
