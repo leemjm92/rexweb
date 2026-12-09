@@ -130,6 +130,8 @@ $ rexweb eval -b "$id" 'document.querySelector("#meta").textContent'
 | `eval JS` | Run JavaScript, `await` included; prints JSON |
 | `wait` | Wait until `--selector` matches, `--text` appears, or the page loads |
 | `screenshot [PATH]` | Save a PNG |
+| `console` | The page's console messages and uncaught errors, with stacks; `--errors`, `--clear`, `--since N` |
+| `network` | Its requests: fetch/XHR status and time, document status, failed loads; `--failed` |
 | `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close` | |
 
 Scripts and agents must keep the ID from `open` and pass it with `-b ID`.
@@ -251,6 +253,13 @@ hides the window when its pane is not on screen.
 
 RexWeb listens on 127.0.0.1 only. Every request needs the token in
 `~/.rexweb/token` (mode 600). RexWeb refuses requests from web pages.
+
+For `console` and `network`, RexWeb adds a script at the start of every page
+and frame. It wraps `console`, `fetch` and `XMLHttpRequest`, always calling
+through to the originals, and listens for errors. The page can only add
+entries to its own pane's log, which stays in RexWeb's memory. One side
+effect: Safari's Web Inspector shows that script as the source of console
+messages.
 
 One side effect: clicking into a page makes RexWeb the active app, so Rex's
 title bar dims.

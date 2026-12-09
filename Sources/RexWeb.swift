@@ -427,6 +427,17 @@ final class OverlayWindow: NSWindow {
   override var canBecomeMain: Bool { true }
 }
 
+// Receives JS.capture's messages. Separate from Panel because the user content
+// controller holds its handlers strongly.
+final class LogSink: NSObject, WKScriptMessageHandler {
+  weak var panel: Panel?
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard var e = message.body as? [String: Any] else { return }
+    if !message.frameInfo.isMainFrame, e["frame"] == nil { e["frame"] = message.frameInfo.request.url?.absoluteString }
+    panel?.record(e)
+  }
+}
+
 final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDelegate {
   let id: String
   let session: String
@@ -450,8 +461,15 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   var focusedInRex = false
   var pendingFocus = false
   var focusURLWhenShown = false
+  // what `rexweb console` and `rexweb network` read: newest last, capped
+  var consoleLog: [[String: Any]] = []
+  var networkLog: [[String: Any]] = []
+  var logSeq = 0
+  var muteScriptErrorUntil = Date.distantPast
+  let logSink = LogSink()
 
   static let barHeight: CGFloat = 30
+  static let logCap = 1000
   static let store = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "6F1C0D2A-9C3B-4E55-9B7A-5E3B0AEB0001")!)
 
   init(id: String, session: String, server: String? = nil) {
@@ -463,10 +481,14 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     conf.applicationNameForUserAgent = "Version/26.4 Safari/605.1.15"
     conf.preferences.isElementFullscreenEnabled = true
     conf.allowsAirPlayForMediaPlayback = true
+    conf.userContentController.addUserScript(WKUserScript(source: JS.capture, injectionTime: .atDocumentStart,
+                                                          forMainFrameOnly: false, in: .page))
+    conf.userContentController.add(logSink, contentWorld: .page, name: "rexwebLog")
     web = WKWebView(frame: .zero, configuration: conf)
     window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                            styleMask: [.borderless], backing: .buffered, defer: false)
     super.init()
+    logSink.panel = self
 
     window.isReleasedWhenClosed = false
     window.hasShadow = false
@@ -629,12 +651,61 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { lastError = nil; finishWaiters(nil); updateChrome() }
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
+  func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    record(["kind": "console", "level": "nav", "text": "navigated to \(webView.url?.absoluteString ?? "")"])
+  }
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    record(["kind": "console", "level": "error", "text": "the page's WebKit process ended (crashed or used too much memory); reload to recover"])
+    finishWaiters("the page's WebKit process ended")
+  }
+
+  // Documents and frames: the HTTP status, which page scripts can't see.
+  func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+               decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+    if let r = navigationResponse.response as? HTTPURLResponse {
+      record(["kind": "network", "type": navigationResponse.isForMainFrame ? "document" : "frame",
+              "url": r.url?.absoluteString ?? "", "status": r.statusCode])
+    }
+    decisionHandler(.allow)
+  }
 
   func failed(_ error: Error) {
     let e = error as NSError
     if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
     lastError = e.localizedDescription
+    let url = (e.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? requested?.absoluteString ?? ""
+    record(["kind": "network", "type": "document", "url": url, "error": e.localizedDescription])
     finishWaiters(lastError)
+  }
+
+  // Adds an entry to the console or network log. Entries from page scripts
+  // arrive through LogSink; keep only known keys, of plain types, clipped.
+  func record(_ raw: [String: Any]) {
+    let strings: [String: Int] = ["kind": 16, "level": 16, "text": 2000, "source": 500, "stack": 4000, "frame": 500,
+                                  "type": 16, "method": 16, "url": 2000, "error": 500, "body": 1000]
+    var e: [String: Any] = [:]
+    for (k, v) in raw {
+      if let n = strings[k], let s = v as? String { e[k] = s.count > n ? String(s.prefix(n)) + "…" : s }
+      else if ["status", "ms"].contains(k), let n = v as? NSNumber { e[k] = n.intValue }
+      else if k == "opaque", let b = v as? Bool { e[k] = b }
+    }
+    guard let kind = e["kind"] as? String, kind == "console" || kind == "network" else { return }
+    if Date() < muteScriptErrorUntil, e["text"] as? String == "Uncaught Script error.", e["source"] == nil { return }
+    logSeq += 1
+    e["seq"] = logSeq
+    e["time"] = Int(Date().timeIntervalSince1970 * 1000)
+    if kind == "console" {
+      consoleLog.append(e)
+      if consoleLog.count > Panel.logCap { consoleLog.removeFirst(consoleLog.count - Panel.logCap) }
+    } else {
+      networkLog.append(e)
+      if networkLog.count > Panel.logCap { networkLog.removeFirst(networkLog.count - Panel.logCap) }
+    }
+  }
+
+  static func isFailure(_ e: [String: Any]) -> Bool {
+    e["error"] != nil || ((e["status"] as? Int) ?? 0) >= 400
   }
 
   var popups: [Popup] = []
@@ -685,6 +756,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     popups.forEach { $0.window.close() }
     popups = []
     finishWaiters("closed")
+    web.configuration.userContentController.removeAllScriptMessageHandlers()
     for k in ["title", "URL", "canGoBack", "canGoForward"] { web.removeObserver(self, forKeyPath: k) }
     window.orderOut(nil)
     window.close()
@@ -1174,6 +1246,155 @@ final class Server {
 }
 
 enum JS {
+  // Installed at document start in every frame (page world). Wraps console,
+  // fetch and XHR, and catches uncaught errors, failed resource loads and CSP
+  // blocks, posting each to the "rexwebLog" handler. What a page posts is the
+  // page's own text: treat it as data. Always calls through to the original.
+  static let capture = #"""
+  (() => {
+    if (window.__rexwebCapture) return;
+    Object.defineProperty(window, '__rexwebCapture', { value: true });
+    const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.rexwebLog;
+    if (!handler) return;
+    const frame = window === window.top ? undefined : location.href;
+    const post = (m) => { try { if (frame) m.frame = frame; handler.postMessage(m); } catch (_) {} };
+    const clip = (s, n = 2000) => (s = String(s), s.length > n ? s.slice(0, n) + '…' : s);
+    const abs = (u) => { try { return new URL(String(u), location.href).href; } catch (_) { return String(u); } };
+    const errText = (e) => (e && e.name ? e.name + ': ' : '') + (e && e.message !== undefined ? e.message : String(e));
+    const show = (v, d = 0, seen = new WeakSet()) => {
+      if (typeof v === 'string') return d ? JSON.stringify(v) : v;
+      if (typeof v === 'function') return '[Function ' + (v.name || 'anonymous') + ']';
+      if (v === null || typeof v !== 'object') return String(v);
+      if (seen.has(v)) return '[Circular]';
+      seen.add(v);
+      try {
+        if (v instanceof Error) return errText(v);
+        if (typeof Element !== 'undefined' && v instanceof Element) {
+          return d ? '<' + v.tagName.toLowerCase() + (v.id ? '#' + v.id : '') + '>' : clip(v.outerHTML, 300);
+        }
+        if (d > 3) return Array.isArray(v) ? '[Array]' : '{…}';
+        if (Array.isArray(v)) {
+          const items = v.slice(0, 50).map((x) => show(x, d + 1, seen));
+          if (v.length > 50) items.push('…' + (v.length - 50) + ' more');
+          return '[' + items.join(', ') + ']';
+        }
+        if (v instanceof Map) return 'Map(' + v.size + ')';
+        if (v instanceof Set) return 'Set(' + v.size + ')';
+        const keys = Object.keys(v);
+        const parts = keys.slice(0, 50).map((k) => { let x; try { x = v[k]; } catch (_) { x = '[getter threw]'; } return k + ': ' + show(x, d + 1, seen); });
+        if (keys.length > 50) parts.push('…' + (keys.length - 50) + ' more');
+        return '{' + parts.join(', ') + '}';
+      } catch (_) {
+        return Object.prototype.toString.call(v);
+      }
+    };
+    // console.log('%s is %d', a, b): apply the format, drop %c styles
+    const format = (args) => {
+      if (typeof args[0] !== 'string' || !args[0].includes('%')) return args.map((a) => show(a)).join(' ');
+      let i = 1;
+      const head = args[0].replace(/%[sdifoOc%]/g, (m) => {
+        if (m === '%%') return '%';
+        if (i >= args.length) return m;
+        const a = args[i++];
+        if (m === '%c') return '';
+        if (m === '%d' || m === '%i') return String(parseInt(a));
+        if (m === '%f') return String(parseFloat(a));
+        return show(a);
+      });
+      return [head].concat(args.slice(i).map((a) => show(a))).join(' ');
+    };
+    const here = () => String(new Error().stack || '').split('\n').slice(2).join('\n');
+    const say = (level, args, stack) => {
+      const m = { kind: 'console', level, text: clip(format(args)) };
+      const err = args.find((a) => a instanceof Error);
+      if (stack || err) m.stack = clip(stack || err.stack || '', 4000);
+      post(m);
+    };
+    for (const level of ['log', 'info', 'warn', 'error', 'debug', 'trace']) {
+      const orig = console[level];
+      if (typeof orig !== 'function') continue;
+      console[level] = function (...args) {
+        try { say(level === 'trace' ? 'log' : level, args, level === 'trace' || level === 'error' ? here() : undefined); } catch (_) {}
+        return orig.apply(this, args);
+      };
+    }
+    const origAssert = console.assert;
+    if (typeof origAssert === 'function') {
+      console.assert = function (cond, ...args) {
+        if (!cond) { try { say('error', ['Assertion failed:'].concat(args), here()); } catch (_) {} }
+        return origAssert.apply(this, arguments);
+      };
+    }
+
+    addEventListener('error', (e) => {
+      const t = e.target;
+      if (t && t !== window && t.tagName) {
+        const url = t.currentSrc || t.src || t.href;
+        if (url) post({ kind: 'network', type: t.tagName.toLowerCase(), method: 'GET', url: abs(url), error: 'failed to load' });
+        return;
+      }
+      const m = { kind: 'console', level: 'error', text: clip('Uncaught ' + (e.error ? errText(e.error) : e.message)) };
+      if (e.filename) m.source = e.filename + ':' + e.lineno + ':' + e.colno;
+      if (e.error && e.error.stack) m.stack = clip(e.error.stack, 4000);
+      post(m);
+    }, true);
+    addEventListener('unhandledrejection', (e) => {
+      const r = e.reason;
+      const m = { kind: 'console', level: 'error', text: clip('Unhandled promise rejection: ' + (r instanceof Error ? errText(r) : show(r))) };
+      if (r && r.stack) m.stack = clip(r.stack, 4000);
+      post(m);
+    });
+    addEventListener('securitypolicyviolation', (e) => {
+      post({ kind: 'console', level: 'error', text: clip('Content Security Policy blocked ' + (e.blockedURI || 'a resource') + ' (' + e.violatedDirective + ')'),
+             source: e.sourceFile ? e.sourceFile + ':' + e.lineNumber : undefined });
+    });
+
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function (input, init) {
+        const t0 = performance.now();
+        const isReq = typeof Request !== 'undefined' && input instanceof Request;
+        const m = { kind: 'network', type: 'fetch', method: String((init && init.method) || (isReq && input.method) || 'GET').toUpperCase(),
+                    url: abs(isReq ? input.url : input) };
+        const p = origFetch.apply(this, arguments);
+        p.then((r) => {
+          m.status = r.status;
+          m.ms = Math.round(performance.now() - t0);
+          if (r.type === 'opaque') { m.opaque = true; return post(m); }
+          if (r.ok) return post(m);
+          r.clone().text().then((b) => { m.body = clip(b, 1000); post(m); }, () => post(m));
+        }, (err) => {
+          m.ms = Math.round(performance.now() - t0);
+          m.error = clip(err && err.name === 'AbortError' ? 'aborted' : errText(err));
+          post(m);
+        });
+        return p;
+      };
+    }
+
+    const xhrs = new WeakMap();
+    const X = XMLHttpRequest.prototype, origOpen = X.open, origSend = X.send;
+    X.open = function (method, url) {
+      xhrs.set(this, { kind: 'network', type: 'xhr', method: String(method).toUpperCase(), url: abs(url) });
+      return origOpen.apply(this, arguments);
+    };
+    X.send = function () {
+      const m = xhrs.get(this), x = this;
+      if (m) {
+        const t0 = performance.now();
+        x.addEventListener('loadend', () => {
+          m.status = x.status;
+          m.ms = Math.round(performance.now() - t0);
+          if (x.status === 0) m.error = 'network error, blocked, or aborted';
+          else if (x.status >= 400 && (x.responseType === '' || x.responseType === 'text')) m.body = clip(x.responseText, 1000);
+          post(m);
+        });
+      }
+      return origSend.apply(this, arguments);
+    };
+  })();
+  """#
+
   static let snapshot = #"""
   const max = args.max || 400;
   const sel = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=tab],[role=menuitem],[role=option],[role=switch],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"])';
@@ -1589,12 +1810,29 @@ final class App: NSObject, NSApplicationDelegate {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
         if !p.web.isLoading, let e = p.refusedError { p.finishWaiters(e) }
       }
+    case "/console", "/network":
+      let isNet = route == "/network"
+      let since = (input["since"] as? NSNumber)?.intValue ?? 0
+      var list = (isNet ? p.networkLog : p.consoleLog).filter { ($0["seq"] as? Int ?? 0) > since }
+      if isNet, input["failed"] as? Bool == true { list = list.filter(Panel.isFailure) }
+      if !isNet, let level = input["level"] as? String, !level.isEmpty {
+        let keep: Set<String> = level == "error" ? ["error"] : level == "warn" ? ["error", "warn"] : [level]
+        list = list.filter { keep.contains($0["level"] as? String ?? "") }
+      }
+      let limit = max(1, (input["limit"] as? NSNumber)?.intValue ?? 200)
+      let more = max(0, list.count - limit)
+      if more > 0 { list = Array(list.suffix(limit)) }
+      if input["clear"] as? Bool == true { if isNet { p.networkLog = [] } else { p.consoleLog = [] } }
+      ok(["id": p.id, "url": p.web.url?.absoluteString ?? "", "entries": list, "omitted": more, "next": p.logSeq])
     case "/back": p.web.goBack(); p.waitForLoad { _ in ok(p.info()) }
     case "/forward": p.web.goForward(); p.waitForLoad { _ in ok(p.info()) }
     case "/reload": p.web.reload(); p.waitForLoad { _ in ok(p.info()) }
     case "/focus": focus(p); ok(p.info())
     case "/eval":
       let code = input["js"] as? String ?? ""
+      // trying statements as an expression raises a SyntaxError that the page
+      // sees as a bare "Script error."; keep it out of the console log
+      p.muteScriptErrorUntil = Date().addingTimeInterval(1)
       js(p, JS.evaluate(code, asExpression: true), [:]) { v, e in
         guard let e else { return ok(["value": v ?? NSNull()]) }
         if !e.contains("SyntaxError") && !e.contains("Unexpected") { return fail(e) }
