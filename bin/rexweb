@@ -38,6 +38,7 @@ Automation:
   screenshot  Save a PNG of the page
   viewport    Show the page at a phone, tablet or desktop width
   appearance  Show the page in dark or light mode
+  record      Record the page as an MP4 or GIF, for demos
 
 Debugging:
   console     Print the page's console messages and uncaught errors
@@ -369,6 +370,35 @@ Usage:
 Options:
   -b, --block BLOCK  act on BLOCK (defaults to the most recently used browser pane)
       --json         output the pane's info as JSON
+EOF
+    ;;
+    record) cat <<'EOF'
+Record a browser pane's page as a video, for PR demos and bug reports.
+
+RexWeb snapshots the page (about 10 times a second by default) until you
+stop, then ffmpeg encodes the frames with their real timing. The outlines
+that show what an agent clicks and types are in the video; the mouse pointer
+isn't. Snapshots work while the pane is hidden too. Needs ffmpeg
+(brew install ffmpeg).
+
+Examples:
+  rexweb record start -b "$id"
+  rexweb click -b "$id" e3; rexweb type -b "$id" e1 'hello'
+  rexweb record stop -b "$id" /tmp/demo.mp4     # or .gif
+  rexweb record status -b "$id"
+
+Usage:
+  rexweb record start [--fps N] [--max SECS] [flags]
+  rexweb record stop [PATH.mp4|PATH.gif] [flags]
+  rexweb record status [flags]
+
+Options:
+  -b, --block BLOCK  act on BLOCK (defaults to the most recently used browser pane)
+      --fps N        snapshots per second, 1 to 30 (default 10)
+      --max SECS     stop by itself after SECS seconds (default 300)
+      --json         output the result as JSON
+
+stop prints the video's path. Without PATH it goes in ~/.rexweb/recordings/.
 EOF
     ;;
     eval) cat <<'EOF'
@@ -880,6 +910,58 @@ case "$cmd" in
     [ ${#rest[@]} -ge 1 ] || die "appearance needs dark, light, or auto"
     out="$(api /appearance "$(jq -nc --arg id "$block" --arg m "${rest[0]}" '{id:$id, mode:$m}')")"
     if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -r '"appearance \(.appearance)"' <<<"$out"; fi
+    ;;
+
+  record|rec)
+    cmd=record; parse "$@"
+    sub="${rest[0]:-status}"; fps=10 max=300 out=""
+    set -- ${rest[@]+"${rest[@]:1}"}
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --fps) need $# "$1"; fps="$2"; shift 2 ;;
+        --max) need $# "$1"; max="$2"; shift 2 ;;
+        -*) die "unknown flag: $1. Run \"rexweb record --help\"." ;;
+        *) out="$1"; shift ;;
+      esac
+    done
+    case "$fps$max" in *[!0-9]*) die "--fps and --max take a whole number" ;; esac
+    case "$sub" in
+      start)
+        res="$(api /record "$(jq -nc --arg id "$block" --argjson f "$fps" --argjson m "$max" '{id:$id, action:"start", fps:$f, max_seconds:$m}')")"
+        if [ "$json" = 1 ]; then jq . <<<"$res"; else jq -r '"recording at \(.fps) fps, up to \(.max_seconds)s. Stop with: rexweb record stop"' <<<"$res"; fi
+        ;;
+      status)
+        res="$(api /record "$(jq -nc --arg id "$block" '{id:$id, action:"status"}')")"
+        if [ "$json" = 1 ]; then jq . <<<"$res"
+        else jq -r 'if .recording then "recording: \(.frames) frames, \(.seconds)s" elif .frames then "stopped (\(.stopped)) with \(.frames) frames; save it with: rexweb record stop" else "not recording" end' <<<"$res"; fi
+        ;;
+      stop)
+        if [ -z "$out" ]; then mkdir -p "$HOME/.rexweb/recordings"; out="$HOME/.rexweb/recordings/rexweb-$(date +%Y%m%d-%H%M%S).mp4"; fi
+        case "$out" in *.mp4|*.gif) ;; *) die "the path must end in .mp4 or .gif" ;; esac
+        dir="$(cd "$(dirname "$out")" 2>/dev/null && pwd -P)" || die "no such directory: $(dirname "$out")"
+        out="$dir/$(basename "$out")"
+        ff="$(command -v ffmpeg || true)"
+        for c in /opt/homebrew/bin/ffmpeg /usr/local/bin/ffmpeg; do [ -z "$ff" ] && [ -x "$c" ] && ff="$c"; done
+        res="$(api /record "$(jq -nc --arg id "$block" '{id:$id, action:"stop"}')" 60)"
+        frames="$(jq -r .frames <<<"$res")" list="$(jq -r .list <<<"$res")" fdir="$(jq -r .dir <<<"$res")"
+        [ "$frames" -gt 0 ] || { rm -rf "$fdir"; die "no frames were recorded"; }
+        [ -n "$ff" ] || die "ffmpeg isn't installed (brew install ffmpeg). The frames are in $fdir, listed with timings in $list"
+        w="$(jq -r '.width // 1280' <<<"$res")" h="$(jq -r '.height // 720' <<<"$res")"
+        w=$((w / 2 * 2)) h=$((h / 2 * 2))
+        fit="scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2"
+        if [ "${out##*.}" = gif ]; then
+          "$ff" -hide_banner -loglevel error -y -f concat -safe 0 -i "$list" \
+            -vf "$fit,fps=12,scale='min(iw,960)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4" \
+            -loop 0 "$out" || die "ffmpeg failed. The frames are in $fdir"
+        else
+          "$ff" -hide_banner -loglevel error -y -f concat -safe 0 -i "$list" -vf "$fit,format=yuv420p" -fps_mode vfr \
+            -c:v libx264 -preset veryfast -crf 23 -movflags +faststart "$out" || die "ffmpeg failed. The frames are in $fdir"
+        fi
+        rm -rf "$fdir"
+        if [ "$json" = 1 ]; then jq --arg p "$out" '{path:$p, frames, seconds, stopped}' <<<"$res"; else echo "$out"; fi
+        ;;
+      *) die "record needs start, stop, or status" ;;
+    esac
     ;;
 
   screenshot|shot)

@@ -15,6 +15,7 @@ struct Config {
   var linkTarget = "split"
   var rexBin = ""
   var remotes: [String] = []
+  var showActions = true // outline what agents click and type
   var configError: String?
 
   static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexweb")
@@ -47,6 +48,7 @@ struct Config {
     func n(_ k: String) -> Double? { (o[k] as? NSNumber)?.doubleValue }
     c.top = n("top"); c.left = n("left"); c.right = n("right"); c.bottom = n("bottom")
     c.gap = n("gap"); c.header = n("header"); c.radius = n("radius")
+    if let b = o["show_actions"] as? Bool { c.showActions = b }
     if let p = o["port"] as? NSNumber { c.port = p.intValue }
     if let b = o["rex_bin"] as? String { c.rexBin = b }
     if let u = o["search_url"] as? String {
@@ -427,6 +429,96 @@ final class OverlayWindow: NSWindow {
   override var canBecomeMain: Bool { true }
 }
 
+// `rexweb record`: snapshots of one pane's page at a steady rate, as JPEG
+// frames with their times. `rexweb record stop` turns them into a video with
+// ffmpeg. Snapshots come from WebKit, so no screen recording permission is
+// needed, and they include the action outlines but not the mouse pointer.
+final class Recorder {
+  let dir: URL
+  let fps: Double
+  let maxSeconds: Double
+  let started = Date()
+  var frames: [(file: String, at: Double)] = []
+  var timer: Timer?
+  var busy = false
+  var stoppedBecause: String?
+  static let maxWidth: CGFloat = 1280
+  let io = DispatchQueue(label: "rexweb.recorder")
+
+  init(pane: String, fps: Double, maxSeconds: Double) throws {
+    dir = FileManager.default.temporaryDirectory.appendingPathComponent("rexweb-rec-\(pane.suffix(6))-\(Int(Date().timeIntervalSince1970))")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    self.fps = fps
+    self.maxSeconds = maxSeconds
+  }
+
+  func start(_ web: WKWebView) {
+    tick(web)
+    timer = Timer.scheduledTimer(withTimeInterval: 1 / fps, repeats: true) { [weak self, weak web] _ in
+      guard let self, let web else { return }
+      if Date().timeIntervalSince(self.started) >= self.maxSeconds { self.stop("reached the \(Int(self.maxSeconds))s limit"); return }
+      self.tick(web)
+    }
+  }
+
+  func tick(_ web: WKWebView) {
+    if busy || web.bounds.width < 2 || web.bounds.height < 2 { return }
+    busy = true
+    let conf = WKSnapshotConfiguration()
+    if web.bounds.width * (web.window?.backingScaleFactor ?? 2) > Recorder.maxWidth {
+      conf.snapshotWidth = NSNumber(value: Double(Recorder.maxWidth / (web.window?.backingScaleFactor ?? 2)))
+    }
+    let at = Date().timeIntervalSince(started)
+    web.takeSnapshot(with: conf) { [weak self] img, _ in
+      guard let self else { return }
+      guard let img, let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { self.busy = false; return }
+      let n = self.frames.count
+      let file = self.dir.appendingPathComponent(String(format: "f%06d.jpg", n)).path
+      self.frames.append((file, at))
+      self.io.async {
+        let rep = NSBitmapImageRep(cgImage: cg)
+        if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+          try? data.write(to: URL(fileURLWithPath: file))
+        }
+        DispatchQueue.main.async { self.busy = false }
+      }
+    }
+  }
+
+  func stop(_ why: String? = nil) {
+    timer?.invalidate()
+    timer = nil
+    if stoppedBecause == nil { stoppedBecause = why ?? "stopped" }
+  }
+
+  // ffmpeg concat list: each frame shown until the next one was taken
+  func finish(_ done: @escaping ([String: Any]) -> Void) {
+    stop()
+    let end = Date().timeIntervalSince(started)
+    io.async {
+      var lines = ["ffconcat version 1.0"]
+      let kept = self.frames.filter { FileManager.default.fileExists(atPath: $0.file) }
+      for (i, f) in kept.enumerated() {
+        let next = i + 1 < kept.count ? kept[i + 1].at : max(f.at + 1 / self.fps, min(end, self.maxSeconds))
+        lines.append("file '\(f.file)'")
+        lines.append(String(format: "duration %.3f", max(0.001, next - f.at)))
+      }
+      if let last = kept.last { lines.append("file '\(last.file)'") }
+      let list = self.dir.appendingPathComponent("frames.txt")
+      try? lines.joined(separator: "\n").appending("\n").write(to: list, atomically: true, encoding: .utf8)
+      var size: [String: Any] = [:]
+      if let first = kept.first, let img = NSImage(contentsOfFile: first.file),
+         let rep = img.representations.first {
+        size = ["width": rep.pixelsWide, "height": rep.pixelsHigh]
+      }
+      DispatchQueue.main.async {
+        done(["dir": self.dir.path, "list": list.path, "frames": kept.count, "seconds": (min(end, self.maxSeconds) * 10).rounded() / 10,
+              "stopped": self.stoppedBecause ?? "stopped"].merging(size) { a, _ in a })
+      }
+    }
+  }
+}
+
 // Receives JS.capture's messages. Separate from Panel because the user content
 // controller holds its handlers strongly.
 final class LogSink: NSObject, WKScriptMessageHandler {
@@ -476,6 +568,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   var logSeq = 0
   var muteScriptErrorUntil = Date.distantPast
   var userZoom: CGFloat = 1 // Cmd-plus and Cmd-minus
+  var recorder: Recorder?
   // `rexweb viewport`: a fixed page width (and maybe height) in CSS pixels.
   // Narrower than the pane: centered. Wider: zoomed out to fit.
   var viewport: (width: CGFloat, height: CGFloat?)?
@@ -790,6 +883,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     popups.forEach { $0.window.close() }
     popups = []
     finishWaiters("closed")
+    recorder?.stop("the pane closed")
     web.configuration.userContentController.removeAllScriptMessageHandlers()
     for k in ["title", "URL", "canGoBack", "canGoForward"] { web.removeObserver(self, forKeyPath: k) }
     window.orderOut(nil)
@@ -1503,6 +1597,63 @@ enum JS {
     return grabBefore + bundle + "\n" + grabAfter
   }()
 
+  // Shows what an agent is doing: an outline around the element, a ripple at
+  // the click point, and a label. Lives in a shadow root that ignores the
+  // mouse and fades out after a second. `screenshot` removes it first.
+  static let show = #"""
+  let rect = args.rect, label = args.label || '';
+  if (!rect && args.target) {
+    const t = args.target;
+    const el = /^@?e\d+$/.test(t) ? document.querySelector(`[data-rexweb-ref="${t.replace('@','')}"]`) : document.querySelector(t);
+    if (el) { const r = el.getBoundingClientRect(); rect = { x: r.left, y: r.top, w: r.width, h: r.height }; }
+  }
+  let host = document.getElementById('__rexweb_actions');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = '__rexweb_actions';
+    host.setAttribute('data-react-grab-ignore', '');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+    host.attachShadow({ mode: 'open' });
+    (document.body || document.documentElement).appendChild(host);
+  }
+  const root = host.shadowRoot, made = [];
+  const add = (css) => { const d = document.createElement('div'); d.style.cssText = 'position:fixed;box-sizing:border-box;transition:opacity .3s;' + css; root.appendChild(d); made.push(d); return d; };
+  const color = '#ff5a1f';
+  if (rect) add(`left:${rect.x - 3}px;top:${rect.y - 3}px;width:${rect.w + 6}px;height:${rect.h + 6}px;border:2px solid ${color};border-radius:6px;box-shadow:0 0 0 4px ${color}33;`);
+  if (args.x != null) {
+    const dot = add(`left:${args.x - 12}px;top:${args.y - 12}px;width:24px;height:24px;border-radius:50%;background:${color}55;border:2px solid ${color};`);
+    dot.animate([{ transform: 'scale(.4)', opacity: 1 }, { transform: 'scale(1.6)', opacity: 0 }], { duration: 700, easing: 'ease-out', fill: 'forwards' });
+  }
+  if (label) {
+    const pill = add(`font:600 12px/1.2 -apple-system,system-ui,sans-serif;color:#fff;background:${color};padding:4px 8px;border-radius:6px;white-space:nowrap;max-width:60vw;overflow:hidden;text-overflow:ellipsis;`);
+    pill.textContent = label;
+    if (rect) {
+      const above = rect.y > 30;
+      pill.style.left = Math.max(4, Math.min(rect.x, innerWidth - 200)) + 'px';
+      pill.style.top = (above ? rect.y - 28 : Math.min(innerHeight - 28, rect.y + rect.h + 8)) + 'px';
+    } else {
+      pill.style.left = '50%'; pill.style.bottom = '16px'; pill.style.transform = 'translateX(-50%)';
+    }
+  }
+  setTimeout(() => { made.forEach((d) => (d.style.opacity = '0')); setTimeout(() => made.forEach((d) => d.remove()), 350); }, args.ms || 1100);
+  return true;
+  """#
+
+  static let hideShow = #"""
+  document.getElementById('__rexweb_actions')?.remove();
+  return true;
+  """#
+
+  // React Grab's toolbar: hidden in screenshots and recordings, then put back
+  static let grabToolbar = #"""
+  for (const el of document.querySelectorAll('body > [data-react-grab], html > [data-react-grab]')) {
+    if (args.hide) { el.dataset.rexwebHidden = '1'; el.style.setProperty('visibility', 'hidden', 'important'); }
+    else if (el.dataset.rexwebHidden) { delete el.dataset.rexwebHidden; el.style.removeProperty('visibility'); }
+  }
+  return true;
+  """#
+
   static let snapshot = #"""
   const max = args.max || 400;
   const sel = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=tab],[role=menuitem],[role=option],[role=switch],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"])';
@@ -1535,7 +1686,9 @@ enum JS {
   if (!el) return { error: 'no element for ' + t + ' (run snapshot first for e-refs)' };
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName.toLowerCase() };
+  const name = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || '').trim().split('\n')[0].slice(0, 40);
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName.toLowerCase(), name,
+           rect: { x: r.left, y: r.top, w: r.width, h: r.height } };
   """#
 
   static let fill = #"""
@@ -2046,6 +2199,28 @@ final class App: NSObject, NSApplicationDelegate {
       }
       // let the page reflow before the caller takes a screenshot
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ok(p.info()) }
+    case "/record":
+      switch input["action"] as? String ?? "status" {
+      case "start":
+        if let r = p.recorder, r.timer != nil { return fail("this pane is already recording; stop it first") }
+        let fps = min(30, max(1, (input["fps"] as? NSNumber)?.doubleValue ?? 10))
+        let maxSeconds = min(1800, max(1, (input["max_seconds"] as? NSNumber)?.doubleValue ?? 300))
+        do {
+          let r = try Recorder(pane: p.id, fps: fps, maxSeconds: maxSeconds)
+          p.recorder = r
+          js(p, JS.grabToolbar, ["hide": true]) { _, _ in r.start(p.web) }
+          ok(["recording": true, "fps": fps, "max_seconds": maxSeconds, "dir": r.dir.path])
+        } catch { fail(error.localizedDescription) }
+      case "stop":
+        guard let r = p.recorder else { return fail("this pane isn't recording. Start with: rexweb record start") }
+        p.recorder = nil
+        js(p, JS.grabToolbar, ["hide": false]) { _, _ in }
+        r.finish { ok($0) }
+      default:
+        guard let r = p.recorder else { return ok(["recording": false]) }
+        ok(["recording": r.timer != nil, "frames": r.frames.count, "seconds": (Date().timeIntervalSince(r.started) * 10).rounded() / 10,
+            "fps": r.fps, "stopped": orNull(r.stoppedBecause)])
+      }
     case "/appearance":
       switch input["mode"] as? String ?? "" {
       case "dark": p.web.appearance = NSAppearance(named: .darkAqua)
@@ -2086,10 +2261,20 @@ final class App: NSObject, NSApplicationDelegate {
         guard e == nil, let d = v as? [String: Any] else { return fail(e ?? "resolve failed") }
         if let err = d["error"] as? String { return fail(err) }
         let x = (d["x"] as? NSNumber)?.doubleValue ?? 0, y = (d["y"] as? NSNumber)?.doubleValue ?? 0
+        if config.showActions {
+          let name = (d["name"] as? String).flatMap { $0.isEmpty ? nil : "“\($0)”" } ?? (d["tag"] as? String ?? "")
+          self.js(p, JS.show, ["rect": d["rect"] ?? NSNull(), "x": x, "y": y, "label": "click \(name)"]) { _, _ in }
+        }
         self.nativeClick(p, x: x, y: y)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { p.waitForLoad { _ in ok(p.info()) } }
       }
     case "/type":
+      if config.showActions {
+        let text = input["text"] as? String ?? ""
+        let shown = text.count > 40 ? String(text.prefix(40)) + "…" : text
+        let target = input["target"] as? String ?? ""
+        js(p, JS.show, ["target": target.isEmpty ? NSNull() : target, "label": "type “\(shown)”", "ms": 1500]) { _, _ in }
+      }
       js(p, JS.fill, ["target": input["target"] as? String ?? "", "text": input["text"] as? String ?? "",
                      "clear": input["clear"] as? Bool ?? false, "submit": input["submit"] as? Bool ?? false]) { v, e in
         guard e == nil else { return fail(e!) }
@@ -2103,16 +2288,18 @@ final class App: NSObject, NSApplicationDelegate {
       }
     case "/press":
       guard let k = input["key"] as? String else { return fail("key required") }
+      if config.showActions { js(p, JS.show, ["label": "press \(k)"]) { _, _ in } }
       if nativeKey(p, k) { ok(["pressed": k]) } else { fail("unknown key \(k)") }
     case "/shot":
       let path = (input["path"] as? String) ?? NSTemporaryDirectory() + "rexweb-\(p.id.suffix(6))-\(Int(Date().timeIntervalSince1970)).png"
       guard path.lowercased().hasSuffix(".png") else { return fail("screenshot path must end in .png") }
-      p.web.takeSnapshot(with: nil) { img, err in
+      js(p, JS.hideShow + JS.grabToolbar, ["hide": true]) { _, _ in p.web.takeSnapshot(with: nil) { img, err in
+        if p.recorder?.timer == nil { self.js(p, JS.grabToolbar, ["hide": false]) { _, _ in } }
         guard let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else { return fail(err?.localizedDescription ?? "snapshot failed") }
         do { try png.write(to: URL(fileURLWithPath: path)); ok(["path": path, "width": rep.pixelsWide, "height": rep.pixelsHigh]) }
         catch { fail(error.localizedDescription) }
-      }
+      } }
     case "/wait":
       let deadline = Date().addingTimeInterval((input["timeout"] as? NSNumber)?.doubleValue ?? 15)
       let args: [String: Any] = ["selector": input["selector"] as? String ?? "", "text": input["text"] as? String ?? ""]

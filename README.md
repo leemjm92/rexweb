@@ -134,6 +134,7 @@ $ rexweb eval -b "$id" 'document.querySelector("#meta").textContent'
 | `network` | Its requests: fetch/XHR status and time, document status, failed loads; `--failed` |
 | `viewport SIZE` | Lay the page out at `mobile`, `tablet`, `laptop`, `desktop`, `WIDTH` or `WIDTHxHEIGHT`; `reset` |
 | `appearance MODE` | `dark`, `light` or `auto` for `prefers-color-scheme` |
+| `record start`, `record stop [PATH]` | Record the page as MP4 or GIF, with the agent's clicks and typing outlined (needs ffmpeg) |
 | `pick` | Turn on the element picker and wait for the person to click something |
 | `picks` | Elements picked with Cmd-C: HTML, React source file and line, selectors, a cropped PNG |
 | `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close` | |
@@ -200,6 +201,7 @@ the pane headers. Floating panes and full screen work too.
 | `rex_bin` | Path of the `rex` command. `install.sh` sets it. |
 | `port` | Port of the local RexWeb server. |
 | `remotes` | Labels of Rex hosts whose sessions get browser panes. `rexweb remote add` sets it. |
+| `show_actions` | `false` stops outlining what agents click and type. Default `true`. |
 
 If a pane sits off its place, set `top`, `left`, `right`, `bottom`, `gap`,
 `header`, or `radius`. Values are in points. They replace the values that

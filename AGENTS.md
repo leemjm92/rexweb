@@ -101,6 +101,21 @@ rexweb viewport -b "$id" reset; rexweb appearance -b "$id" auto
   prints the share of pixels that changed and writes a diff image with the
   changes highlighted. Read the diff image, not just the number.
 
+## Show your work and record it
+
+`click`, `type`, and `press` briefly outline the element and label what you
+did ("click “Save”", "type “hello”"), so the person can follow along.
+`screenshot` leaves the outline out. To make a demo for a PR or bug report:
+
+```sh
+rexweb record start -b "$id"          # up to 5 minutes; --fps, --max
+# ...drive the page...
+rexweb record stop -b "$id" /tmp/demo.mp4   # or .gif; prints the path
+```
+
+Recording needs ffmpeg. It works while the pane is hidden. The mouse pointer
+isn't in the video; the outlines are.
+
 ## Let the person point at an element
 
 On localhost, 127.0.0.1, `*.localhost` and file pages, rexweb loads
