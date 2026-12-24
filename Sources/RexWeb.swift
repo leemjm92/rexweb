@@ -6,6 +6,9 @@ import Network
 import Security
 import WebKit
 
+/// A machine whose Rex sessions this Mac shows. `port` is the port on it that reaches this RexWeb.
+struct Remote: Equatable { let host: String; let port: Int }
+
 struct Config {
   var top: Double?, left: Double?, right: Double?, bottom: Double?
   var gap: Double?, header: Double?, radius: Double?
@@ -14,7 +17,7 @@ struct Config {
   var fallbackBrowser = ""
   var linkTarget = "split"
   var rexBin = ""
-  var remotes: [String] = []
+  var remotes: [Remote] = []
   var showActions = true // outline what agents click and type
   var configError: String?
 
@@ -55,7 +58,12 @@ struct Config {
       if u.contains("%s") { c.searchURL = u } else { c.configError = "search_url needs %s where the query goes" }
     }
     if let f = o["fallback_browser"] as? String { c.fallbackBrowser = f }
-    if let r = o["remotes"] as? [String] { c.remotes = r.filter { !$0.isEmpty } }
+    // {"host", "port"}; a bare host is from before each Mac had its own port there
+    c.remotes = (o["remotes"] as? [Any] ?? []).compactMap { any in
+      let d = any as? [String: Any]
+      guard let host = any as? String ?? d?["host"] as? String, !host.isEmpty else { return nil }
+      return Remote(host: host, port: (d?["port"] as? NSNumber)?.intValue ?? c.port)
+    }
     if let t = o["links"] as? String {
       if ["tab", "split"].contains(t) { c.linkTarget = t } else { c.configError = "links must be \"split\" or \"tab\"" }
     }
@@ -198,19 +206,20 @@ enum Rex {
 
   struct Grid { let columns, rows, cellWidth, cellHeight: Double }
 
-  static func size(block: String, session: String, server: String? = nil) -> (displayed: Bool, grid: Grid?)? {
+  /// Whether a Rex app on this Mac shows the block, whether one owns it (Rex gives a terminal
+  /// to the client the person last used it from), and its grid.
+  static func size(block: String, session: String, server: String? = nil) -> (displayed: Bool, owned: Bool, grid: Grid?)? {
     guard let data = run(["block", "call", "-s", session, "-b", block, "size"], server: server),
           let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    let desired = (o["desired"] as? [[String: Any]]) ?? []
-    // On a remote, only an app on this Mac showing the block counts: another
-    // Mac (or the remote's own screen) may be showing it instead.
-    let shown = server.map { host in
-      let mine = Remotes.myApps(on: host)
-      return desired.contains { mine.contains($0["client_id"] as? String ?? "") }
-    } ?? !desired.isEmpty
+    let desired = Set(((o["desired"] as? [[String: Any]]) ?? []).compactMap { $0["client_id"] as? String })
+    let owner = o["owner"] as? String ?? ""
+    // Only apps on this Mac count: another Mac may be showing the block instead.
+    let mine = Remotes.myApps(on: server, knowing: desired)
+    let shown = mine.map { !$0.isDisjoint(with: desired) } ?? (server == nil && !desired.isEmpty)
+    let owned = shown && mine?.contains(owner) == true
     func n(_ k: String) -> Double? { (o[k] as? NSNumber)?.doubleValue }
-    guard let c = n("columns"), let r = n("rows"), let w = n("cell_width_px"), let h = n("cell_height_px") else { return (shown, nil) }
-    return (shown, Grid(columns: c, rows: r, cellWidth: w, cellHeight: h))
+    guard let c = n("columns"), let r = n("rows"), let w = n("cell_width_px"), let h = n("cell_height_px") else { return (shown, owned, nil) }
+    return (shown, owned, Grid(columns: c, rows: r, cellWidth: w, cellHeight: h))
   }
 
   static let labelQueue = DispatchQueue(label: "rexweb.label")
@@ -227,19 +236,21 @@ enum Rex {
   }
 }
 
-/// Browser panes in sessions on other Rex servers ("remotes", by host label, from
-/// `remotes` in ~/.rexweb/config.json). RexWeb.app still runs here, on the Mac that
-/// shows the Rex window, so the page is drawn here; only the layout comes from the
-/// remote server and only HTTP crosses the network.
+/// Browser panes in sessions on other Rex servers ("remotes", from `remotes` in
+/// ~/.rexweb/config.json). A pane is drawn by the RexWeb on the Mac whose Rex app shows
+/// it, so only the layout and HTTP cross the network.
 ///
-/// - `rex -S HOST forward share` makes 127.0.0.1:PORT on HOST reach this app, so a
-///   rexweb-pane running there can register (see `rexweb remote add`).
+/// - Each viewing Mac has its own port on the host, which a Link keeps reaching this app,
+///   and a file there, ~/.rexweb/viewers/ID.json, with that port and this Mac's token
+///   (`rexweb remote add` makes both). So a host can have a RexWeb of its own, and
+///   several Macs can view it.
+/// - rexweb-pane, on the host, asks each RexWeb it can reach whether its Mac owns the
+///   pane (/place), registers with that one, and moves when the person changes Macs.
 /// - A pane's session is looked up on the local server first, then on each remote.
 /// - A remote pane's localhost URLs go through `rex -S HOST forward open`, on the
 ///   same port number when it's free here, so links and redirects keep working.
 enum Remotes {
-  static var shares: [String: Process] = [:]
-  static var serverOf: [String: String] = [:] // session -> remote host ("" = local)
+  static var links: [Link] = []
   static var pageForwards: [String: (process: Process, base: URL)] = [:] // "host|port" -> forward
   static let lock = NSLock()
 
@@ -258,15 +269,20 @@ enum Remotes {
     // A crashed RexWeb can't clean up: end its forwards, which would hold the port.
     let stale = Process()
     stale.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-    stale.arguments = ["-f", "rex .*forward (share --port \(config.port) 127\\.0\\.0\\.1:\(config.port)|open --url-only --port )"]
+    stale.arguments = ["-f", "rex .*forward (share .*--port [0-9]+ 127\\.0\\.0\\.1:\(config.port)$|open --url-only .*--port )"]
     try? stale.run(); stale.waitUntilExit()
-    for host in config.remotes { share(host) }
+    links = config.remotes.map(Link.init)
+    links.forEach { $0.connect() }
+    // The network was down while the Mac slept: don't wait out the delay.
+    NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+      links.forEach { $0.retryNow() }
+    }
   }
 
   /// Closes forwards on `host` that match. A `rex forward` process that is killed
   /// leaves its block on the server, still holding the port.
   static func closeForwards(on host: String, direction: String, listen: String) {
-    guard let data = Rex.run(["forward", "ls", "--json"], server: host),
+    guard let data = Rex.run(["forward", "ls", "--all", "--json"], server: host),
           let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let list = o["forwards"] as? [[String: Any]] else { return }
     for f in list where f["direction"] as? String == direction && f["listen"] as? String == listen {
@@ -288,66 +304,56 @@ enum Remotes {
     return String(decoding: data, as: UTF8.self).split(separator: "\n").last.map(String.init)
   }
 
-  static func share(_ host: String) {
-    Rex.queue.async {
-      closeForwards(on: host, direction: "remote", listen: "127.0.0.1:\(config.port)")
-      guard let session = holder(on: host) else {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { share(host) }
-        return
-      }
-      DispatchQueue.main.async { startShare(host, session: session) }
-    }
-  }
-
-  static func startShare(_ host: String, session: String) {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: config.rexBin)
-    p.environment = Rex.environment
-    p.arguments = Rex.argv(["forward", "share", "-s", session,
-                            "--port", String(config.port), "127.0.0.1:\(config.port)"], server: host)
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    p.terminationHandler = { _ in
-      DispatchQueue.main.asyncAfter(deadline: .now() + 3) { share(host) }
-    }
-    do { try p.run(); shares[host] = p; log("sharing 127.0.0.1:\(config.port) with \(host)") }
-    catch { log("can't share with \(host): \(error)") }
-  }
-
   /// Where a pane's block lives: its session, and its server (nil for the local
   /// server, else a remote's label). Block IDs are unique across servers, and
   /// current Rex doesn't give panes REX_SESSION, so the block is what we have.
   /// Blocks; call it off the main thread. Nil when no server has the block.
   static func locate(block: String) -> (server: String?, session: String)? {
-    for server in [nil] + config.remotes.map(Optional.some) {
+    for server in [nil] + config.remotes.map({ Optional.some($0.host) }) {
       guard let data = Rex.run(["block", "inspect", block, "--json"], server: server),
             let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let session = o["session_id"] as? String else { continue }
-      lock.lock(); serverOf[session] = server ?? ""; lock.unlock()
       return (server, session)
     }
     return nil
   }
 
-  static var apps: [String: (ids: Set<String>, at: Date)] = [:]
+  static var places: [String: (server: String?, session: String)] = [:]
 
-  /// IDs of the Rex apps on this Mac connected to `host`: apps whose Tailscale
-  /// node is the one `host` sees us as. They change on reconnect; cached 5s. Blocks.
-  static func myApps(on host: String) -> Set<String> {
-    lock.lock(); let cached = apps[host]; lock.unlock()
-    if let cached, Date().timeIntervalSince(cached.at) < 5 { return cached.ids }
+  /// Whether a Rex app on this Mac shows and owns a block that may have no panel here. Blocks.
+  static func place(block: String) -> (shows: Bool, owns: Bool) {
+    lock.lock(); let known = places[block]; lock.unlock()
+    if let known, let z = Rex.size(block: block, session: known.session, server: known.server) { return (z.displayed, z.owned) }
+    let found = locate(block: block)
+    lock.lock(); places[block] = found; lock.unlock()
+    guard let found, let z = Rex.size(block: block, session: found.session, server: found.server) else { return (false, false) }
+    return (z.displayed, z.owned)
+  }
+
+  static var apps: [String: (mine: Set<String>, all: Set<String>, at: Date)] = [:] // "" = local server
+
+  /// IDs of the Rex apps on this Mac connected to `host` (nil: the local server). A client
+  /// from another machine has a Tailscale node; on a remote, ours is the one `host` sees us
+  /// as. Cached for 5s, or until a client in `knowing` isn't in the list. Blocks. Nil when
+  /// the server doesn't say.
+  static func myApps(on host: String?, knowing: Set<String>) -> Set<String>? {
+    lock.lock(); let cached = apps[host ?? ""]; lock.unlock()
+    if let cached {
+      let age = Date().timeIntervalSince(cached.at)
+      if age < 1 || (age < 5 && knowing.isSubset(of: cached.all)) { return cached.mine }
+    }
     func json(_ args: [String]) -> [String: Any]? {
       Rex.run(args, server: host).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
-    guard let me = (json(["api", "call", "server.whoami"])?["principal"] as? [String: Any])?["node"] as? String,
-          let clients = json(["api", "call", "client.list"])?["clients"] as? [[String: Any]] else { return cached?.ids ?? [] }
-    let ids = Set(clients.compactMap { c -> String? in
-      guard (c["info"] as? [String: Any])?["kind"] as? String == "app",
-            (c["principal"] as? [String: Any])?["node"] as? String == me else { return nil }
-      return c["client_id"] as? String
-    })
-    lock.lock(); apps[host] = (ids, Date()); lock.unlock()
-    return ids
+    let me = host == nil ? nil : (json(["api", "call", "server.whoami"])?["principal"] as? [String: Any])?["node"] as? String
+    guard host == nil || me != nil,
+          let clients = json(["api", "call", "client.list"])?["clients"] as? [[String: Any]] else { return cached?.mine }
+    let mine = clients.filter {
+      ($0["info"] as? [String: Any])?["kind"] as? String == "app" && ($0["principal"] as? [String: Any])?["node"] as? String == me
+    }
+    func ids(_ list: [[String: Any]]) -> Set<String> { Set(list.compactMap { $0["client_id"] as? String }) }
+    lock.lock(); apps[host ?? ""] = (ids(mine), ids(clients), Date()); lock.unlock()
+    return ids(mine)
   }
 
   static func isLoopback(_ url: URL) -> Bool {
@@ -373,6 +379,19 @@ enum Remotes {
     var c = URLComponents(url: url, resolvingAgainstBaseURL: false)
     c?.host = base.host
     c?.port = base.port
+    return c?.url ?? url
+  }
+
+  /// The reverse of localURL: what a page's URL here is called on `host`, for the pane
+  /// and agents there.
+  static func hostURL(_ url: URL, on host: String) -> URL {
+    guard isLoopback(url), let port = url.port else { return url }
+    lock.lock()
+    let key = pageForwards.first { $0.key.hasPrefix("\(host)|") && $0.value.base.port == port }?.key
+    lock.unlock()
+    guard let key, let there = Int(key.split(separator: "|").last ?? ""), there != port else { return url }
+    var c = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    c?.port = there
     return c?.url ?? url
   }
 
@@ -412,13 +431,14 @@ enum Remotes {
   static func stopAll() {
     lock.lock()
     let pages = pageForwards
-    let all = pages.values.map(\.process) + shares.values
+    let all = pages.values.map(\.process) + links.compactMap(\.process)
     lock.unlock()
     for p in all where p.isRunning { p.terminationHandler = nil; p.terminate() }
     // and their blocks on the servers, which outlive the processes
     let group = DispatchGroup()
-    for host in shares.keys {
-      group.enter(); Rex.queue.async { closeForwards(on: host, direction: "remote", listen: "127.0.0.1:\(config.port)"); group.leave() }
+    for l in links {
+      l.stopped = true
+      group.enter(); Rex.queue.async { closeForwards(on: l.remote.host, direction: "remote", listen: "127.0.0.1:\(l.remote.port)"); group.leave() }
     }
     for (key, f) in pages {
       let host = String(key.split(separator: "|").first ?? "")
@@ -426,6 +446,98 @@ enum Remotes {
       group.enter(); Rex.queue.async { closeForwards(on: host, direction: "local", listen: "127.0.0.1:\(port)"); group.leave() }
     }
     _ = group.wait(timeout: .now() + 5)
+  }
+}
+
+/// Waits between tries at something on another machine: 3s, then twice as long each
+/// time, up to a minute. A try that lasted a minute starts over at 3s.
+struct Backoff {
+  private var delay = 3.0
+  mutating func next(after ran: TimeInterval) -> TimeInterval {
+    if ran >= 60 { delay = 3 }
+    defer { delay = min(60, delay * 2) }
+    return delay
+  }
+  mutating func reset() { delay = 3 }
+}
+
+/// Keeps one remote's port reaching this app with `rex -S HOST forward share`, and
+/// knows whether it does and why not (`rexweb doctor` shows it). Main thread only.
+final class Link {
+  enum State: String { case connecting, connected, failed }
+
+  let remote: Remote
+  private(set) var state = State.connecting
+  private(set) var detail = ""
+  private(set) var process: Process?
+  var stopped = false
+  private var backoff = Backoff()
+  private var trying = false
+  private var retry: DispatchWorkItem?
+
+  init(_ remote: Remote) { self.remote = remote }
+
+  func connect() {
+    guard !stopped, !trying else { return }
+    trying = true
+    retry?.cancel(); retry = nil
+    let remote = remote
+    Rex.queue.async {
+      Remotes.closeForwards(on: remote.host, direction: "remote", listen: "127.0.0.1:\(remote.port)")
+      let session = Remotes.holder(on: remote.host)
+      DispatchQueue.main.async {
+        guard let session else { return self.ended("can't reach Rex on \(remote.host)", ran: 0) }
+        self.run(session)
+      }
+    }
+  }
+
+  /// Try again without waiting, if it's waiting.
+  func retryNow() {
+    backoff.reset()
+    if retry != nil { connect() }
+  }
+
+  private func run(_ session: String) {
+    guard !stopped else { return }
+    let p = Process(), out = Pipe(), err = Pipe(), started = Date()
+    p.executableURL = URL(fileURLWithPath: config.rexBin)
+    p.environment = Rex.environment
+    p.arguments = Rex.argv(["forward", "share", "-s", session, "--port", String(remote.port), "127.0.0.1:\(config.port)"], server: remote.host)
+    p.standardOutput = out
+    p.standardError = err
+    // It prints where it listens once it does, then keeps running.
+    out.fileHandleForReading.readabilityHandler = { h in
+      if h.availableData.isEmpty { h.readabilityHandler = nil; return }
+      DispatchQueue.main.async {
+        guard self.process === p, self.state != .connected else { return }
+        self.state = .connected
+        self.detail = ""
+        log("\(self.remote.host) reaches this RexWeb on its port \(self.remote.port)")
+      }
+    }
+    p.terminationHandler = { _ in
+      out.fileHandleForReading.readabilityHandler = nil
+      let said = String(decoding: err.fileHandleForReading.availableData, as: UTF8.self)
+        .split(separator: "\n").last.map(String.init) ?? "the forward ended"
+      DispatchQueue.main.async {
+        guard self.process === p else { return }
+        self.process = nil
+        self.ended(said.contains("address already in use") ? "port \(self.remote.port) there is taken" : said, ran: Date().timeIntervalSince(started))
+      }
+    }
+    do { try p.run(); process = p } catch { ended(error.localizedDescription, ran: 0) }
+  }
+
+  private func ended(_ why: String, ran: TimeInterval) {
+    trying = false
+    guard !stopped else { return }
+    if state != .failed || detail != why { log("\(remote.host) can't reach this RexWeb: \(why)") }
+    state = .failed
+    detail = why
+    let again = DispatchWorkItem { self.connect() }
+    retry = again
+    DispatchQueue.main.asyncAfter(deadline: .now() + backoff.next(after: ran), execute: again)
   }
 }
 
@@ -762,8 +874,15 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     }
   }
 
+  /// The page's URL as the pane's own machine knows it.
+  var url: String {
+    guard let u = web.url else { return "" }
+    return (server.map { Remotes.hostURL(u, on: $0) } ?? u).absoluteString
+  }
+
   func info() -> [String: Any] {
-    ["id": id, "session": session, "server": orNull(server), "url": web.url?.absoluteString ?? "", "title": web.title ?? "",
+    ["id": id, "session": session, "server": orNull(server), "url": url, "title": web.title ?? "",
+     "last_active": lastActive.timeIntervalSince1970,
      "loading": web.isLoading, "visible": visible, "error": orNull(lastError),
      "viewport": viewport.map { v in v.height.map { "\(Int(v.width))x\(Int($0))" } ?? "\(Int(v.width))" } ?? NSNull(),
      "appearance": web.appearance.map { $0.name == .darkAqua ? "dark" : "light" } ?? "auto"]
@@ -1105,6 +1224,7 @@ final class Tracker {
   var refreshing = Set<String>()
   var dirty = Set<String>()
   var eventsProcesses: [String: Process] = [:] // "" = local server
+  var eventsBackoff: [String: Backoff] = [:]
   var rexWasActive = false
   var insets = RexChrome.read()
 
@@ -1116,7 +1236,7 @@ final class Tracker {
     }
     Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refreshAll() }
     startEvents(nil)
-    for host in config.remotes { startEvents(host) }
+    for r in config.remotes { startEvents(r.host) }
   }
 
   func startEvents(_ server: String?) {
@@ -1132,8 +1252,14 @@ final class Tracker {
       if d.isEmpty { return }
       DispatchQueue.main.async { self?.refreshAll() }
     }
+    let started = Date()
     p.terminationHandler = { [weak self] _ in
-      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.startEvents(server) }
+      DispatchQueue.main.async {
+        guard let self else { return }
+        let ran = Date().timeIntervalSince(started)
+        let wait = server.map { self.eventsBackoff[$0, default: Backoff()].next(after: ran) } ?? 2
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { self.startEvents(server) }
+      }
     }
     do { try p.run(); eventsProcesses[server ?? ""] = p } catch { log("events failed: \(error)") }
   }
@@ -1369,8 +1495,10 @@ final class Server {
     if headers["origin"] != nil || headers["sec-fetch-site"] != nil || headers["sec-fetch-mode"] != nil {
       return (403, "rexweb doesn't accept requests from web pages")
     }
-    let host = headers["host"] ?? ""
-    guard host == "127.0.0.1:\(config.port)" || host == "localhost:\(config.port)" else {
+    // A name other than loopback means a web page rebound its DNS to us. The port can
+    // differ: on a remote, this RexWeb is on that machine's port for this Mac.
+    let host = (headers["host"] ?? "").split(separator: ":", omittingEmptySubsequences: false)
+    guard host.count == 2, ["127.0.0.1", "localhost"].contains(host[0]), Int(host[1]) != nil else {
       return (403, "rexweb only accepts requests to 127.0.0.1:\(config.port)")
     }
     guard method == "POST" else { return (405, "use POST") }
@@ -2029,6 +2157,7 @@ final class App: NSObject, NSApplicationDelegate {
   var waiterKey = 0
   var noteBatch = 0
   static let pickCap = 50
+  static let instance = UUID().uuidString // tells one running RexWeb from another
   static let pickDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexweb/picks")
 
   /// `notify` false: the caller wakes waiters itself, once a whole batch is in
@@ -2283,6 +2412,17 @@ final class App: NSObject, NSApplicationDelegate {
         "window_names": wins.isEmpty ? NSNull() as Any : wins.contains { !$0.name.isEmpty } as Any,
         "config_error": orNull(config.configError),
       ])
+    case "/remotes":
+      return ok(["instance": App.instance, "remotes": Remotes.links.map { l in
+        ["host": l.remote.host, "port": l.remote.port, "state": l.state.rawValue, "detail": l.detail] as [String: Any]
+      }])
+    case "/place":
+      guard let id = input["id"] as? String else { return fail("id required") }
+      Rex.queue.async {
+        let at = Remotes.place(block: id)
+        DispatchQueue.main.async { ok(["id": id, "shows": at.shows, "owns": at.owns]) }
+      }
+      return
     case "/list":
       return ok(["panels": panels.values.sorted { $0.lastActive > $1.lastActive }.map { $0.info() }])
     case "/register":
@@ -2417,12 +2557,12 @@ final class App: NSObject, NSApplicationDelegate {
       var replied = false
       let timeout = (input["timeout"] as? NSNumber)?.doubleValue ?? 30
       DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
-        if !replied { replied = true; reply(408, ["error": "the page was still loading after \(Int(timeout))s", "url": p.web.url?.absoluteString ?? ""]) }
+        if !replied { replied = true; reply(408, ["error": "the page was still loading after \(Int(timeout))s", "url": p.url]) }
       }
       p.waitForLoad { err in
         guard !replied else { return }
         replied = true
-        err == nil ? ok(p.info()) : reply(502, ["error": err!, "url": p.web.url?.absoluteString ?? ""])
+        err == nil ? ok(p.info()) : reply(502, ["error": err!, "url": p.url])
       }
     case "/nav", "/open":
       guard let url = input["url"] as? String else { return fail("url required") }
@@ -2446,7 +2586,7 @@ final class App: NSObject, NSApplicationDelegate {
       let more = max(0, list.count - limit)
       if more > 0 { list = Array(list.suffix(limit)) }
       if input["clear"] as? Bool == true { if isNet { p.networkLog = [] } else { p.consoleLog = [] } }
-      ok(["id": p.id, "url": p.web.url?.absoluteString ?? "", "entries": list, "omitted": more, "next": p.logSeq])
+      ok(["id": p.id, "url": p.url, "entries": list, "omitted": more, "next": p.logSeq])
     case "/grab":
       guard JS.grab != nil else { return fail("React Grab isn't bundled with this RexWeb. Reinstall rexweb.") }
       let on = input["on"] as? Bool ?? true
@@ -2540,7 +2680,9 @@ final class App: NSObject, NSApplicationDelegate {
             return DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { attempt(left - 1) }
           }
           guard let v, !(v is NSNull) else { return fail("the page changed while it was read. Run snapshot again.") }
-          ok(v)
+          var out = v as? [String: Any] ?? [:]
+          out["url"] = p.url // the page may know itself by a forward's port
+          ok(out)
         }
       }
       attempt(10)
@@ -2585,6 +2727,8 @@ final class App: NSObject, NSApplicationDelegate {
         if p.recorder?.timer == nil { self.js(p, JS.grabToolbar, ["hide": false]) { _, _ in } }
         guard let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else { return fail(err?.localizedDescription ?? "snapshot failed") }
+        // for a CLI on another machine, which can't read a file here
+        if input["inline"] as? Bool == true { return ok(["png": png.base64EncodedString(), "width": rep.pixelsWide, "height": rep.pixelsHigh]) }
         do { try png.write(to: URL(fileURLWithPath: path)); ok(["path": path, "width": rep.pixelsWide, "height": rep.pixelsHigh]) }
         catch { fail(error.localizedDescription) }
       } }
@@ -2599,7 +2743,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
       }
       p.waitForLoad { err in
-        if let err { return reply(502, ["error": err, "url": p.web.url?.absoluteString ?? ""]) }
+        if let err { return reply(502, ["error": err, "url": p.url]) }
         poll()
       }
     default:

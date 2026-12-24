@@ -2,6 +2,11 @@
 # Holds a Rex pane for a RexWeb browser panel. RexWeb draws a native WebKit
 # view over this pane's body; this process keeps the pane alive, re-registers
 # the panel if RexWeb restarts, and closes the panel when the pane goes away.
+#
+# The RexWeb that draws the page is the one on the Mac the person is using this
+# pane from: this machine's own ("local"), or that of a Mac viewing this session
+# from elsewhere. Each such Mac has a file in ~/.rexweb/viewers with its port on
+# this machine and its token (see `rexweb remote`).
 set -u
 PATH="$PATH:/usr/bin:/opt/homebrew/bin:/usr/local/bin"
 url="${1:-}"
@@ -14,9 +19,20 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexweb needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
 
+viewers="$HOME/.rexweb/viewers"
+at=""      # the RexWeb that has the panel: "local" or a viewer's file
+left=()    # RexWebs that had it and haven't confirmed closing it
+
+others() { local f; for f in "$viewers"/*.json; do [ -f "$f" ] && echo "$f"; done; }
+
+# post WHERE PATH BODY [TIMEOUT]
 post() {
-  curl -s -m "${3:-3}" -X POST "http://127.0.0.1:$port$1" -H 'content-type: application/json' \
-    -H "x-rexweb-token: $(cat "$HOME/.rexweb/token" 2>/dev/null)" -d "$2"
+  local p="$port" t
+  if [ "$1" = local ]; then t="$(cat "$HOME/.rexweb/token" 2>/dev/null)"
+  else { read -r p; read -r t; } < <(jq -r '.port, .token' "$1" 2>/dev/null); fi
+  [ -n "$p" ] || return 1
+  curl -s -m "${4:-3}" -X POST "http://127.0.0.1:$p$2" -H 'content-type: application/json' \
+    -H "x-rexweb-token: $t" -d "$3"
 }
 
 shown=""
@@ -35,19 +51,38 @@ app_path() {
 }
 
 ensure_app() {
-  post /health '{}' 1 >/dev/null && return 0
+  post local /health '{}' 1 >/dev/null && return 0
   local app; app="$(app_path)"
   [ -n "$app" ] || return 2
   show "rexweb · starting RexWeb…"
   open -g "$app"
-  for _ in $(seq 1 50); do post /health '{}' 1 >/dev/null && return 0; sleep 0.1; done
+  for _ in $(seq 1 50); do post local /health '{}' 1 >/dev/null && return 0; sleep 0.1; done
   show "rexweb · RexWeb didn't start. Run: rexweb doctor"
   return 1
 }
 
+# How much the pane is WHERE's: 3 the person is using it from that Mac, 2 it shows
+# there, 1 it doesn't, 0 no answer.
+rank() {
+  post "$1" /place "$target" 2 2>/dev/null |
+    jq -r 'if .owns then 3 elif .shows then 2 elif .id then 1 else 0 end' 2>/dev/null | grep . || echo 0
+}
+
+# Set $best to the RexWeb whose Mac the pane is on, and $best_rank. $at wins a tie.
+choose() {
+  local w n
+  best="${at:-local}"; best_rank="$(rank "$best")"
+  while read -r w; do
+    [ "$best_rank" = 3 ] && return
+    [ "$w" = "${at:-local}" ] && continue
+    n="$(rank "$w")"
+    [ "$n" -gt "$best_rank" ] && { best="$w"; best_rank="$n"; }
+  done < <(echo local; others)
+}
+
 register() {
   local out
-  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --argjson f "$focus" \
+  out="$(post "$at" /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --argjson f "$focus" \
     '{id:$id, session:$s, url:$u, focus:$f}')")"
   if jq -e '.id' >/dev/null 2>&1 <<<"$out"; then
     show "rexweb · ${url:-blank}"
@@ -57,28 +92,79 @@ register() {
 }
 
 connect() {
-  ensure_app
-  case $? in
-    0) register ;;
-    2) show "rexweb · RexWeb.app isn't installed. Close this pane, or run ./install.sh"; missing=$((missing + 1)) ;;
-  esac
+  if [ -z "$(others)" ]; then at=local
+  else
+    # a new pane takes a moment to show up in a Rex window
+    for _ in 1 2 3 4 5; do choose; [ "$best_rank" -ge 2 ] && break; sleep 0.2; done
+    # no Mac shows it: this machine's own RexWeb if it has one, else any that answers
+    if [ "$best_rank" -lt 2 ] && [ -n "$(app_path)" ]; then best=local; fi
+    at="$best"
+  fi
+  if [ "$at" = local ]; then
+    ensure_app
+    case $? in
+      0) ;;
+      2) if [ -z "$(others)" ]; then
+           show "rexweb · RexWeb.app isn't installed. Close this pane, or run ./install.sh"; missing=$((missing + 1))
+         else show "rexweb · waiting for a Mac that shows this pane"; fi
+         return ;;
+      *) return ;;
+    esac
+  fi
+  register
 }
 
-cleanup() { post /close "$(jq -nc --arg id "$id" '{id:$id}')" 1 >/dev/null; exit 0; }
+# Follow the person to another Mac: the page reloads there at the same URL. Two looks in
+# a row have to agree, so a brief change doesn't reload the page.
+follow() {
+  [ -n "$(others)" ] || return
+  local was="$at"
+  choose
+  if [ "$best" = "$at" ] || [ "$best_rank" -lt 2 ]; then next=""; return; fi
+  if [ "$best" != "$next" ]; then next="$best"; return; fi
+  next=""; at="$best"
+  register
+  left+=("$was")
+}
+
+# Close the panel where it was. That Mac may be asleep, so keep trying.
+leave() {
+  local w keep=()
+  for w in ${left[@]+"${left[@]}"}; do
+    [ "$w" = "$at" ] && continue
+    { [ "$w" = local ] || [ -f "$w" ]; } || continue
+    post "$w" /close "$target" 1 >/dev/null 2>&1 || keep+=("$w")
+  done
+  left=(${keep[@]+"${keep[@]}"})
+}
+
+cleanup() {
+  [ -n "$at" ] && post "$at" /close "$target" 1 >/dev/null
+  at=""; leave
+  exit 0
+}
 trap cleanup EXIT HUP INT TERM
 
-missing=0
+missing=0 next=""
+target="$(jq -nc --arg id "$id" '{id:$id}')"
 show "rexweb · ${url:-blank}"
 connect
 focus=false
 
 while [ "$missing" -lt 30 ]; do
   sleep 2 & wait $!
-  info="$(post /info "$(jq -nc --arg id "$id" '{id:$id}')" 2)"
-  if cur="$(jq -er '.url // empty' <<<"$info" 2>/dev/null)"; then
-    url="$cur"; missing=0
-    show "rexweb · $url"
-  elif ! jq -e '.id' <<<"$info" >/dev/null 2>&1; then
-    connect
+  info="$(post "$at" /info "$target" 2)"
+  if jq -e --arg id "$id" '.id == $id' >/dev/null 2>&1 <<<"$info"; then
+    cur="$(jq -r '.url // empty' <<<"$info")"
+    [ -n "$cur" ] && url="$cur"
+    missing=0
+    show "rexweb · ${url:-blank}"
+    follow
+  elif [ -n "$info" ] || [ "$at" = local ]; then
+    connect # it restarted
+  else
+    was="$at"; connect # that Mac went away
+    [ "$at" = "$was" ] || left+=("$was")
   fi
+  [ ${#left[@]} -eq 0 ] || leave
 done

@@ -222,14 +222,26 @@ pixels.
 rexweb remote add mac-mini     # a label from: rex hosts
 ```
 
-This copies `rexweb-pane` and your token into `~/.rexweb` on that machine and
-adds it to `remotes` in `~/.rexweb/config.json`. RexWeb then keeps
-`rex -S mac-mini forward share` running, so a pane there reaches it. On the
-remote machine, open a browser pane beside the current pane with:
+This gives your Mac a port of its own on that machine and writes it, with your
+token, to `~/.rexweb/viewers` there. It also copies `rexweb-pane` there and adds
+the machine to `remotes` in `~/.rexweb/config.json`. RexWeb then keeps
+`rex -S mac-mini forward share` running, so a pane there reaches it. If the
+connection drops, RexWeb tries again after 3 seconds, then less often, up to once
+a minute, and at once when your Mac wakes. After updating rexweb, run
+`remote add` again.
+
+On the remote machine, run `rexweb open localhost:3000`. If rexweb isn't installed
+there, open a browser pane beside the current pane with:
 
 ```sh
 rex split --split=right --shell=none -- ~/.rexweb/rexweb-pane localhost:3000
 ```
+
+The remote machine can have a RexWeb of its own, and several Macs can view it. A
+pane opens on the Mac you're using it from: the one Rex says owns the pane, or
+else one that shows it. When you use it from another Mac, the page moves there. It
+loads again at the same URL, with that Mac's cookies, so what you typed into it is
+lost. The `rexweb` command on the remote machine finds the pane wherever it is.
 
 A remote pane's `localhost` means the remote machine: RexWeb reaches it through
 `rex -S mac-mini forward open`, on the same port number when it's free here, so
@@ -237,8 +249,9 @@ links and redirects keep working.
 
 - The remote machine needs `jq` and `curl`.
 - A remote pane shows only while a Rex app on this Mac displays its session.
-- One Mac at a time per remote: the forward uses the same port on the remote
-  machine for every Mac.
+- `rexweb record` works only for a pane drawn on the machine you run it on. The
+  screenshots `rexweb picks` lists are on the Mac that draws the pane.
+- `rexweb doctor` says whether each machine reaches your RexWeb, and why not.
 - `rexweb remote ls` lists the hosts, `rexweb remote remove HOST` stops it.
 
 ## Troubleshooting
