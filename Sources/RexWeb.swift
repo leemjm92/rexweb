@@ -277,11 +277,13 @@ enum Remotes {
   }
 
   /// A session on `host` to hold our forward blocks (they stay hidden in it).
-  /// Rex can't pick one by itself once the host has several. Blocks.
+  /// Rex can't pick one by itself once the host has several. Makes one only when the
+  /// host says it has none: a failed `ls` (say, the network isn't up yet after sleep)
+  /// must not, or every retry could leave another session behind. Blocks.
   static func holder(on host: String) -> String? {
-    if let data = Rex.run(["ls", "--json"], server: host),
-       let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-       let first = (o["sessions"] as? [[String: Any]])?.first?["session_id"] as? String { return first }
+    guard let data = Rex.run(["ls", "--json"], server: host),
+          let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    if let first = (o["sessions"] as? [[String: Any]])?.first { return first["session_id"] as? String }
     guard let data = Rex.run(["new", "rexweb"], server: host) else { return nil }
     return String(decoding: data, as: UTF8.self).split(separator: "\n").last.map(String.init)
   }
@@ -289,17 +291,20 @@ enum Remotes {
   static func share(_ host: String) {
     Rex.queue.async {
       closeForwards(on: host, direction: "remote", listen: "127.0.0.1:\(config.port)")
-      let session = holder(on: host)
+      guard let session = holder(on: host) else {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { share(host) }
+        return
+      }
       DispatchQueue.main.async { startShare(host, session: session) }
     }
   }
 
-  static func startShare(_ host: String, session: String?) {
+  static func startShare(_ host: String, session: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: config.rexBin)
     p.environment = Rex.environment
-    p.arguments = Rex.argv(["forward", "share"] + (session.map { ["-s", $0] } ?? [])
-                           + ["--port", String(config.port), "127.0.0.1:\(config.port)"], server: host)
+    p.arguments = Rex.argv(["forward", "share", "-s", session,
+                            "--port", String(config.port), "127.0.0.1:\(config.port)"], server: host)
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
     p.terminationHandler = { _ in
