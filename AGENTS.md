@@ -169,6 +169,10 @@ with Chrome and run `rexweb cookies import --domain ...`.
 
 ## How it talks
 
+If a person views this machine's Rex sessions from another Mac, that Mac's RexWeb
+may draw the pane. The CLI finds it, and `-b` works the same. When they switch
+Macs, the page reloads there, so take a new `snapshot` if a ref stops working.
+
 RexWeb listens on `127.0.0.1:18802`. Every request is a POST with JSON and an
 `x-rexweb-token` header holding the contents of `~/.rexweb/token`. RexWeb
 refuses requests from web pages. Use the CLI unless you need the raw API.
